@@ -8,17 +8,21 @@ and timestamps so writes and tests remain deterministic.
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import Enum
+from numbers import Real
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, cast
 
 from hermes_constants import get_hermes_home
 
 
 _SCHEMA_VERSION = 3
+# SQLite stores PRAGMA busy_timeout in a signed 32-bit millisecond integer.
+_SQLITE_MAX_BUSY_TIMEOUT_MS = 2_147_483_647
 
 
 class RunState(str, Enum):
@@ -121,6 +125,19 @@ _STEP_UNKNOWN_RESOLUTIONS = frozenset(
         (StepState.UNKNOWN, StepState.FAILED),
         (StepState.UNKNOWN, StepState.CANCELLED),
         (StepState.UNKNOWN, StepState.INTERRUPTED),
+    }
+)
+_ONE_STEP_RUN_TRANSITIONS = frozenset(
+    {
+        (RunState.RUNNING, StepState.RUNNING, RunState.COMPLETED, StepState.SUCCEEDED),
+        (RunState.RUNNING, StepState.RUNNING, RunState.FAILED, StepState.FAILED),
+        (
+            RunState.RUNNING,
+            StepState.RUNNING,
+            RunState.CANCELLED,
+            StepState.CANCELLED,
+        ),
+        (RunState.RUNNING, StepState.RUNNING, RunState.UNKNOWN, StepState.UNKNOWN),
     }
 )
 
@@ -302,21 +319,55 @@ def _json_load(value: str) -> Mapping[str, Any]:
 class DurableRunLedger:
     """Small profile-local ledger with explicit, versioned schema migration."""
 
-    def __init__(self, db_path: Optional[Path] = None):
+    def __init__(self, db_path: Optional[Path] = None, *, timeout: object = 5.0):
+        timeout_seconds, busy_timeout_ms = self._validate_timeout(timeout)
         self.db_path = Path(db_path or (get_hermes_home() / "durable_runs.db"))
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(self.db_path, timeout=5.0)
+        self._conn = sqlite3.connect(self.db_path, timeout=timeout_seconds)
         self._conn.row_factory = sqlite3.Row
         try:
             from hermes_state import apply_wal_with_fallback
 
             apply_wal_with_fallback(self._conn, db_label="durable_runs.db")
-            self._conn.execute("PRAGMA busy_timeout=5000")
+            self._conn.execute(f"PRAGMA busy_timeout={busy_timeout_ms}")
             self._conn.execute("PRAGMA foreign_keys=ON")
             self._migrate()
         except BaseException:
             self._conn.close()
             raise
+
+    @staticmethod
+    def _validate_timeout(timeout: object) -> tuple[float, int]:
+        """Validate seconds and return SQLite's bounded millisecond timeout."""
+        numeric_timeout = cast(Any, timeout)
+        if isinstance(timeout, bool):
+            raise TypeError("timeout must be a finite positive number")
+        if not isinstance(timeout, Real):
+            # Keep unsupported numeric types as TypeError, but normalize a
+            # finite-looking value whose float conversion overflows to the
+            # same deterministic ValueError as an oversized Real.
+            try:
+                converted = float(numeric_timeout)
+            except TypeError:
+                raise TypeError("timeout must be a finite positive number") from None
+            except (OverflowError, ValueError):
+                raise ValueError("timeout exceeds SQLite's maximum") from None
+            if not math.isfinite(converted):
+                raise ValueError("timeout exceeds SQLite's maximum")
+            raise TypeError("timeout must be a finite positive number")
+        try:
+            busy_timeout_ms = math.ceil(numeric_timeout * 1000)
+        except (OverflowError, TypeError, ValueError):
+            raise ValueError("timeout must produce a bounded millisecond value") from None
+        if not 1 <= busy_timeout_ms <= _SQLITE_MAX_BUSY_TIMEOUT_MS:
+            raise ValueError("timeout must produce a bounded millisecond value")
+        try:
+            timeout_seconds = float(numeric_timeout)
+        except (OverflowError, ValueError):
+            raise ValueError("timeout exceeds SQLite's maximum") from None
+        if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
+            raise ValueError("timeout must be a finite positive number")
+        return timeout_seconds, busy_timeout_ms
 
     def __enter__(self) -> "DurableRunLedger":
         return self
@@ -667,6 +718,216 @@ class DurableRunLedger:
         except BaseException:
             self._conn.rollback()
             raise
+
+    def transition_one_step_run(
+        self,
+        *,
+        run_id: str,
+        step_id: str,
+        expected_run_state: RunState,
+        expected_step_state: StepState,
+        target_run_state: RunState,
+        target_step_state: StepState,
+        run_event: EventRecord,
+        step_event: EventRecord,
+    ) -> TransitionResult:
+        """Atomically transition one run and its producer-owned execution step."""
+        self._validate_id("run_id", run_id)
+        self._validate_id("step_id", step_id)
+        if not isinstance(run_event, EventRecord) or not isinstance(
+            step_event, EventRecord
+        ):
+            raise TypeError("run_event and step_event must be EventRecord values")
+        self._validate_id("run_event id", run_event.id)
+        self._validate_id("step_event id", step_event.id)
+        for event_name, event in (
+            ("run_event", run_event),
+            ("step_event", step_event),
+        ):
+            for field_name in ("kind", "occurred_at"):
+                value = getattr(event, field_name)
+                if not isinstance(value, str):
+                    raise TypeError(
+                        f"{event_name} {field_name} must be a non-empty string"
+                    )
+                if not value:
+                    raise ValueError(
+                        f"{event_name} {field_name} must be a non-empty string"
+                    )
+
+        expected_run_state = RunState(expected_run_state)
+        expected_step_state = StepState(expected_step_state)
+        target_run_state = RunState(target_run_state)
+        target_step_state = StepState(target_step_state)
+        EventState(run_event.state)
+        EventState(step_event.state)
+
+        paired_edge = (
+            expected_run_state,
+            expected_step_state,
+            target_run_state,
+            target_step_state,
+        )
+        valid_shape = (
+            run_event.id != step_event.id
+            and run_event.run_id == run_id
+            and run_event.step_id is None
+            and step_event.run_id == run_id
+            and step_event.step_id == step_id
+        )
+        if not valid_shape or paired_edge not in _ONE_STEP_RUN_TRANSITIONS:
+            return TransitionResult.CONFLICT
+
+        run_payload_json = self._transition_payload_json(
+            run_event,
+            projection="run",
+            projection_id=run_id,
+            expected_state=expected_run_state.value,
+            target_state=target_run_state.value,
+            authoritative_evidence=False,
+        )
+        step_payload_json = self._transition_payload_json(
+            step_event,
+            projection="step",
+            projection_id=step_id,
+            expected_state=expected_step_state.value,
+            target_state=target_step_state.value,
+            authoritative_evidence=False,
+        )
+        clears_owner = (
+            expected_step_state is StepState.RUNNING
+            and target_step_state is not StepState.RUNNING
+        )
+
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            run_row = self._conn.execute(
+                "SELECT state, updated_at FROM durable_runs WHERE id = ?", (run_id,)
+            ).fetchone()
+            step_row = self._conn.execute(
+                "SELECT * FROM durable_run_steps WHERE id = ?", (step_id,)
+            ).fetchone()
+            run_event_row = self._conn.execute(
+                "SELECT * FROM durable_run_events WHERE id = ?", (run_event.id,)
+            ).fetchone()
+            step_event_row = self._conn.execute(
+                "SELECT * FROM durable_run_events WHERE id = ?", (step_event.id,)
+            ).fetchone()
+
+            relation_matches = step_row is not None and step_row["run_id"] == run_id
+            step_state = step_row["state"] if step_row is not None else None
+            owner_is_clear = step_row is not None and all(
+                step_row[key] is None
+                for key in (
+                    "owner_pid",
+                    "owner_process_start_time",
+                    "owner_generation",
+                )
+            )
+            exact_duplicate = (
+                run_row is not None
+                and run_row["state"] == target_run_state.value
+                and run_row["updated_at"] == run_event.occurred_at
+                and step_row is not None
+                and relation_matches
+                and step_state == target_step_state.value
+                and step_row["updated_at"] == step_event.occurred_at
+                and self._stored_event_matches(
+                    run_event_row, run_event, run_payload_json
+                )
+                and self._stored_event_matches(
+                    step_event_row, step_event, step_payload_json
+                )
+                and (not clears_owner or owner_is_clear)
+            )
+            if exact_duplicate:
+                self._conn.commit()
+                return TransitionResult.NO_OP
+
+            can_apply = (
+                run_row is not None
+                and run_row["state"] == expected_run_state.value
+                and relation_matches
+                and step_state == expected_step_state.value
+                and run_event_row is None
+                and step_event_row is None
+            )
+            if not can_apply:
+                self._conn.rollback()
+                return TransitionResult.CONFLICT
+
+            self._insert_event(run_event, run_payload_json, transition_generated=True)
+            self._insert_event(step_event, step_payload_json, transition_generated=True)
+            if clears_owner:
+                step_updated = self._conn.execute(
+                    """UPDATE durable_run_steps
+                       SET state = ?, updated_at = ?, owner_pid = NULL,
+                           owner_process_start_time = NULL, owner_generation = NULL
+                       WHERE run_id = ? AND id = ? AND state = ?""",
+                    (
+                        target_step_state.value,
+                        step_event.occurred_at,
+                        run_id,
+                        step_id,
+                        expected_step_state.value,
+                    ),
+                )
+            else:
+                step_updated = self._conn.execute(
+                    """UPDATE durable_run_steps SET state = ?, updated_at = ?
+                       WHERE run_id = ? AND id = ? AND state = ?""",
+                    (
+                        target_step_state.value,
+                        step_event.occurred_at,
+                        run_id,
+                        step_id,
+                        expected_step_state.value,
+                    ),
+                )
+            if step_updated.rowcount != 1:
+                self._conn.rollback()
+                return TransitionResult.CONFLICT
+
+            run_updated = self._conn.execute(
+                """UPDATE durable_runs SET state = ?, updated_at = ?
+                   WHERE id = ? AND state = ?""",
+                (
+                    target_run_state.value,
+                    run_event.occurred_at,
+                    run_id,
+                    expected_run_state.value,
+                ),
+            )
+            if run_updated.rowcount != 1:
+                self._conn.rollback()
+                return TransitionResult.CONFLICT
+            self._conn.commit()
+            return TransitionResult.APPLIED
+        except BaseException:
+            self._conn.rollback()
+            raise
+
+    @staticmethod
+    def _validate_id(name: str, value: object) -> None:
+        if not isinstance(value, str):
+            raise TypeError(f"{name} must be a non-empty string")
+        if not value:
+            raise ValueError(f"{name} must be a non-empty string")
+
+    @staticmethod
+    def _stored_event_matches(
+        row: Optional[sqlite3.Row], event: EventRecord, payload_json: str
+    ) -> bool:
+        return bool(
+            row is not None
+            and row["transition_generated"] == 1
+            and row["run_id"] == event.run_id
+            and row["step_id"] == event.step_id
+            and row["kind"] == event.kind
+            and row["state"] == EventState(event.state).value
+            and row["occurred_at"] == event.occurred_at
+            and row["payload_json"] == payload_json
+        )
 
     def _insert_event(
         self,
