@@ -1324,6 +1324,9 @@ def _build_child_agent(
     # 'leaf' (default) cannot; 'orchestrator' retains the delegation
     # toolset subject to depth/kill-switch bounds applied below.
     role: str = "leaf",
+    *,
+    aggregate_delegation_id: Optional[str] = None,
+    background_requested: Optional[bool] = None,
 ):
     """
     Build a child AIAgent on the main thread (thread-safe construction).
@@ -1669,6 +1672,41 @@ def _build_child_agent(
     child._parent_subagent_id = parent_subagent_id
     child._subagent_goal = goal
     child._parent_turn_id = getattr(parent_agent, "_current_turn_id", "") or ""
+
+    # Candidate preparation is deliberately limited to the model-visible
+    # delegate_task producer. Existing direct/plugin lifecycle callers omit both
+    # keyword-only values and therefore do not import the observer, resolve its
+    # profile path, fingerprint this process, or allocate durable identities.
+    if aggregate_delegation_id is not None and background_requested is not None:
+        candidate = None
+        try:
+            from agent.durable_run_delegation_observer import (
+                DelegationDurableObserver,
+            )
+            from agent.durable_run_recovery import _process_start_time
+            from hermes_constants import get_hermes_home
+
+            process_pid = os.getpid()
+            process_start_time = _process_start_time(process_pid)
+            candidate = DelegationDurableObserver.prepare_candidate(
+                db_path=get_hermes_home() / "durable_runs.db",
+                subagent_id=subagent_id,
+                aggregate_delegation_id=aggregate_delegation_id,
+                task_index=task_index,
+                goal=goal,
+                background_requested=background_requested,
+                process_pid=process_pid,
+                process_start_time=process_start_time,
+                parent_session_id=getattr(parent_agent, "session_id", None),
+                child_session_id=getattr(child, "session_id", None),
+                parent_subagent_id=parent_subagent_id,
+                role=effective_role,
+            )
+        except Exception:
+            logger.warning(
+                "delegation observer candidate disabled (preparation_error)"
+            )
+        setattr(child, "_durable_delegation_observer_candidate", candidate)
     # Stable sidebar marker: delegate subagent sessions must stay out of
     # session pickers even when a parent delete orphans them (parent_session_id
     # → NULL). Mirrors /branch's ``_branched_from`` pattern — see
@@ -2811,6 +2849,91 @@ _PARENT_FINALIZATION_LOCK_GUARD = threading.Lock()
 _PARENT_FINALIZATION_FALLBACK_LOCK = threading.RLock()
 _CHILD_CONSTRUCTION_LOCK = threading.RLock()
 
+_OBSERVER_MAX_CHILDREN = 64
+_OBSERVER_MAX_MAPPING_BYTES = 8 * 1024
+
+
+def _encode_observer_child_mapping(
+    children: List[tuple[int, Dict[str, Any], Any]],
+) -> bytes:
+    """Encode the private ordered task-index/short-child correlation only."""
+    mapping = []
+    seen_indices = set()
+    seen_subagent_ids = set()
+    for task_index, _task, child in sorted(children, key=lambda item: item[0]):
+        subagent_id = getattr(child, "_subagent_id", None)
+        if (
+            type(task_index) is not int
+            or task_index < 0
+            or task_index in seen_indices
+            or not isinstance(subagent_id, str)
+            or not subagent_id
+            or subagent_id in seen_subagent_ids
+        ):
+            raise ValueError("invalid observer child mapping")
+        seen_indices.add(task_index)
+        seen_subagent_ids.add(subagent_id)
+        mapping.append({"task_index": task_index, "subagent_id": subagent_id})
+    return json.dumps(
+        mapping,
+        allow_nan=False,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+
+
+def _observer_batch_is_admissible(child_count: int, encoded_mapping: bytes) -> bool:
+    return (
+        type(child_count) is int
+        and 0 < child_count <= _OBSERVER_MAX_CHILDREN
+        and isinstance(encoded_mapping, bytes)
+        and len(encoded_mapping) <= _OBSERVER_MAX_MAPPING_BYTES
+    )
+
+
+def _discard_durable_observer_batch(
+    children: List[tuple[int, Dict[str, Any], Any]],
+) -> None:
+    for _index, _task, child in children:
+        try:
+            child._durable_delegation_observer_candidate = None
+            child._durable_delegation_observer = None
+        except Exception:
+            pass
+
+
+def _admit_durable_observer_batch(
+    children: List[tuple[int, Dict[str, Any], Any]],
+) -> Optional[bytes]:
+    """Admit every prepared child before issuing the first durable intent."""
+    try:
+        candidates: List[Any] = [
+            getattr(child, "_durable_delegation_observer_candidate", None)
+            for _index, _task, child in children
+        ]
+        if not candidates or any(candidate is None for candidate in candidates):
+            raise ValueError("observer candidate unavailable")
+        encoded_mapping = _encode_observer_child_mapping(children)
+        if not _observer_batch_is_admissible(len(children), encoded_mapping):
+            raise ValueError("observer batch bounds exceeded")
+    except Exception:
+        _discard_durable_observer_batch(children)
+        return None
+
+    # No durable write occurs above this line. Intent failures are child-local
+    # and fail open; admitted siblings remain independent as required.
+    for (_index, _task, child), observer in zip(children, candidates):
+        child._durable_delegation_observer = observer
+        try:
+            observer.create_intent()
+        except Exception:
+            # The concrete observer is fail-open itself; keep this producer
+            # boundary equally defensive for construction/test doubles.
+            child._durable_delegation_observer = None
+            logger.warning("delegation observer disabled at intent (unexpected_error)")
+    return encoded_mapping
+
 
 def _build_child_preserving_parent_tools(**kwargs):
     """Build a child without leaking its resolved toolset into the parent."""
@@ -3036,6 +3159,9 @@ def delegate_task(
 
     # Load config
     cfg = _load_config()
+    durable_observation_enabled = is_truthy_value(
+        cfg.get("durable_run_observation"), default=False
+    )
     default_max_iter = cfg.get("max_iterations", DEFAULT_MAX_ITERATIONS)
     # Model-supplied max_iterations is ignored — the config value is authoritative
     # so users get predictable budgets. The kwarg is retained for internal callers
@@ -3109,13 +3235,28 @@ def delegate_task(
     # live_paths is empty and delegation proceeds exactly as before.
     from tools.delegation_live_log import (
         create_live_transcripts,
+        new_live_delegation_id,
         update_manifest_statuses,
         wrap_progress_callback,
     )
 
-    live_deleg_id, live_writers, live_paths = create_live_transcripts(
-        task_list, context
-    )
+    observer_aggregate_id = None
+    if durable_observation_enabled:
+        try:
+            # Allocate the existing public aggregate correlation once at the
+            # real pre-transcript boundary, then reuse it for live logs, async
+            # dispatch, and private observer metadata.
+            observer_aggregate_id = new_live_delegation_id()
+        except Exception:
+            logger.warning("delegation observer batch disabled (aggregate_id_error)")
+    if observer_aggregate_id is None:
+        live_deleg_id, live_writers, live_paths = create_live_transcripts(
+            task_list, context
+        )
+    else:
+        live_deleg_id, live_writers, live_paths = create_live_transcripts(
+            task_list, context, delegation_id=observer_aggregate_id
+        )
 
     # Capture the ORIGINATING session's wake target BEFORE any child agent is
     # constructed: _build_child_agent() -> AIAgent() -> agent_init calls
@@ -3168,6 +3309,14 @@ def delegate_task(
             override_acp_command=creds.get("command"),
             override_acp_args=creds.get("args"),
             role=effective_role,
+            **(
+                {
+                    "aggregate_delegation_id": observer_aggregate_id,
+                    "background_requested": background,
+                }
+                if observer_aggregate_id is not None
+                else {}
+            ),
         )
         # Tee the child's progress events into its live transcript log.
         # wrap_progress_callback preserves the inner callback contract
@@ -3181,6 +3330,12 @@ def delegate_task(
             )
             child._live_transcript_path = str(_writer.path)
         children.append((i, t, child))
+
+    _observer_child_mapping = None
+    if observer_aggregate_id is not None:
+        _observer_child_mapping = _admit_durable_observer_batch(children)
+        if _observer_child_mapping is None:
+            observer_aggregate_id = None
 
     def _execute_and_aggregate(*, honor_parent_interrupt: bool = True) -> dict:
         """Run all built children (1 or N), join on them, aggregate results,
@@ -3553,7 +3708,7 @@ def delegate_task(
             max_async_children=_get_max_async_children(),
             # Reuse the live-transcript directory's id (when created) so the
             # returned delegation_id matches cache/delegation/live/<id>/.
-            delegation_id=live_deleg_id,
+            delegation_id=live_deleg_id or observer_aggregate_id,
             progress_fn=_batch_progress,
         )
 

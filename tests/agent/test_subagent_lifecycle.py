@@ -19,6 +19,7 @@ from agent.subagent_lifecycle import (
 class FakeChild:
     def __init__(self, ident="sa-test"):
         self._subagent_id = ident
+        self.session_id = ""
         self._delegate_role = "leaf"
         self._delegate_depth = 1
         self.provider = "test"
@@ -65,10 +66,6 @@ def lifecycle(monkeypatch):
     return SubagentLifecycleService(lambda: parent)
 
 
-
-
-
-
 def test_cancel_is_cooperative_and_forged_handle_is_unknown(lifecycle):
     handle = lifecycle.launch(SubagentLaunchRequest(goal="x"))
     assert lifecycle.cancel(handle, reason="test").accepted
@@ -93,12 +90,6 @@ def test_cancel_uses_explicit_hard_interrupt(lifecycle):
     lifecycle.wait(handle, timeout_seconds=1)
 
 
-
-
-
-
-
-
 def test_public_lifecycle_runs_host_aggregation(monkeypatch):
     memory = Mock()
     parent = SimpleNamespace(
@@ -114,7 +105,9 @@ def test_public_lifecycle_runs_host_aggregation(monkeypatch):
     child.session_id = "child-session"
     hook = Mock()
 
-    monkeypatch.setattr("tools.delegate_tool._build_child_agent", lambda **_kwargs: child)
+    monkeypatch.setattr(
+        "tools.delegate_tool._build_child_agent", lambda **_kwargs: child
+    )
     monkeypatch.setattr(
         "tools.delegate_tool._run_single_child",
         lambda *_args, **_kwargs: {
@@ -155,6 +148,42 @@ def test_public_lifecycle_runs_host_aggregation(monkeypatch):
     assert parent.session_cost_status == "estimated"
 
 
+def test_public_lifecycle_caller_remains_unobserved(monkeypatch, tmp_path):
+    import sys
+
+    parent = SimpleNamespace(session_id="parent-unobserved", enabled_toolsets=["file"])
+    child = FakeChild("sa-unobserved")
+    child.session_id = "child-unobserved"
+    build_kwargs = []
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "profile"))
+    monkeypatch.delitem(
+        sys.modules, "agent.durable_run_delegation_observer", raising=False
+    )
+    monkeypatch.setattr(
+        "tools.delegate_tool._build_child_agent",
+        lambda **kwargs: build_kwargs.append(kwargs) or child,
+    )
+    monkeypatch.setattr(
+        "tools.delegate_tool._run_single_child",
+        lambda *_args, **_kwargs: {
+            "task_index": 0,
+            "status": "completed",
+            "summary": "unchanged",
+            "api_calls": 1,
+            "duration_seconds": 0.01,
+        },
+    )
+
+    service = SubagentLifecycleService(lambda: parent)
+    handle = service.launch(SubagentLaunchRequest(goal="plugin-owned child"))
+    assert service.wait(handle, timeout_seconds=1).state is SubagentState.SUCCEEDED
+
+    assert "aggregate_delegation_id" not in build_kwargs[0]
+    assert "background_requested" not in build_kwargs[0]
+    assert "agent.durable_run_delegation_observer" not in sys.modules
+    assert not (tmp_path / "profile" / "durable_runs.db").exists()
+    assert get_active_subagent_parent() is None
 
 
 def test_agent_turn_binds_and_clears_lifecycle_parent(monkeypatch):
