@@ -1,6 +1,6 @@
 # Durable Run Engine RFC
 
-**Status:** Draft; Stage 2 transition storage implemented but not integrated
+**Status:** Draft; Stage 3 ownership and read-only recovery implemented but not integrated
 
 **Date:** 2026-08-04
 
@@ -10,7 +10,11 @@
 
 Hermes should gain a durable execution ledger that records what a long-running agent run intended, attempted, observed, and proved. The ledger is an evidence source, not an executor: it must never infer that an ambiguous side effect did or did not happen. Recovery policy and execution integration are separate stages.
 
-Stages 1 and 2 add an isolated, profile-local SQLite store at `<HERMES_HOME>/durable_runs.db` with versioned migrations, typed records, and guarded event-plus-projection transactions. Nothing imports or instantiates it on an existing path, so current agent behavior is unchanged.
+Stages 1 through 3 add an isolated, profile-local SQLite store at
+`<HERMES_HOME>/durable_runs.db` with versioned migrations, typed records,
+guarded event-plus-projection transactions, exact in-flight ownership, and a
+read-only crash classifier. Nothing imports or instantiates these modules on an
+existing execution path, so current agent behavior is unchanged.
 
 ## Problem
 
@@ -147,8 +151,8 @@ also records `transition_generated=1` outside the user-controlled payload,
 and `NO_OP` requires that durable provenance marker as well as an exact
 payload and projection match. Ordinary events, including every row migrated
 from schema v1, have `transition_generated=0` and cannot qualify as guarded
-transition retries. Owner generation remains explicitly deferred to the
-Stage 3 ownership migration.
+transition retries. Schema v3 ownership generation is stored separately from
+this transition envelope and is guarded by the ownership APIs below.
 
 ## Storage Architecture
 
@@ -181,6 +185,85 @@ all schema-v1 history as ordinary regardless of payload contents. Only the
 guarded run/step transition APIs write `1`; public `append_event()` writes
 `0` and continues to reject the reserved `_durable_transition` payload key.
 
+### Schema v3 and execution ownership
+
+Schema v3 adds nullable `owner_pid`, `owner_process_start_time`, and
+`owner_generation` columns to steps. Migrated rows remain unowned. A complete
+owner is the tuple `(pid, process_start_time, generation)`; a PID alone is
+never accepted as identity. New claims require a positive PID, an available
+process start-time fingerprint, a non-empty caller-supplied generation, and a
+currently `running`, unowned step.
+
+`claim_step_ownership(run_id, step_id, owner)` and
+`release_step_ownership(run_id, step_id, owner)` execute under `BEGIN
+IMMEDIATE` and return typed `APPLIED`, `NO_OP`, or `CONFLICT` outcomes. An
+exact duplicate claim is a no-op. A release applies only while the exact owner
+tuple is still stored. Once a step is unowned, every release conflicts: schema
+v3 retains no release provenance with which to distinguish a retry from an
+unrelated owner. A different process identity or generation also conflicts, so
+concurrent claimants have one winner and a stale claimant cannot release a
+newer claim. Ownership is not a lease and dead-owner takeover is deliberately
+not automatic in Stage 3.
+
+Every applied step transition out of `running` clears all three owner columns
+in the same guarded `BEGIN IMMEDIATE` event-plus-projection transaction. This
+rule covers every allowed exit, including `interrupted` and `unknown`, because
+ownership describes an active execution rather than certainty about its
+outcome. A duplicate transition remains `NO_OP` only when its transition event,
+target projection, and cleared ownership projection all match exactly.
+
+Owner liveness reuses the repository's cross-platform PID and process
+start-time helpers. A missing start-time fingerprint or failed probe is
+`unknown`, not live-by-PID. A nonexistent PID or mismatched start-time
+fingerprint proves that the recorded owner identity is dead, including PID
+reuse.
+
+### Stage 3 read-only recovery classifier
+
+`agent/durable_run_recovery.py` accepts the in-flight step, its durable events,
+owner-liveness result, effect contract and idempotency key, process-registry
+evidence, optional checkpoint reference, and verification evidence. It returns
+a typed classification/action proposal without opening or mutating the ledger.
+The classifier's generic boundary observations are `effect.dispatched` and
+`effect.result`, joined through existing event payload and evidence foreign-key
+fields. A result resolves one dispatch only when the result is `committed` and
+its payload contains an exact string `dispatch_event_id` equal to that dispatch
+event's ID. That result is validated only by `verified` evidence whose
+`event_id` equals the exact result ID and whose `run_id` and `step_id` equal the
+recovery step. Missing, malformed, non-string, or merely step-level links do not
+count. Correlation is by durable IDs, never timestamp ordering.
+
+- If any dispatched effect lacks a complete dispatch → committed result →
+  verified evidence chain, the step is always `unknown` and must be reconciled,
+  regardless of other older results/evidence, owner liveness, or read-only,
+  idempotent, or non-idempotent effect contract. When dispatches exist, only a
+  complete chain for every dispatch permits a `succeeded` / `continue`
+  proposal.
+- With no dispatch, live ownership or live process-registry evidence remains
+  `running` with a `wait` proposal.
+- With no dispatch, a proved-dead local read-only owner is `interrupted` and
+  may be proposed for validation before rerun.
+- No-dispatch dead-owner work under any other effect contract remains
+  `unknown`; the classifier does not infer replay safety from owner death.
+- No unknown effect is proposed for replay; in particular, unknown
+  non-idempotent effects are blocked on reconciliation.
+- With no dispatch events, a committed result may produce a `succeeded` /
+  `continue` proposal only when verified evidence links by `event_id` to that
+  exact result. Unrelated step-level evidence is insufficient; completion
+  policy remains outside the classifier.
+
+Stage 4 producers must persist the dispatch event ID into each corresponding
+committed result's `payload.dispatch_event_id`, then attach verification
+evidence to that exact result via `EvidenceRecord.event_id` while preserving the
+same run and step IDs. Producing only step-level evidence, relying on insertion
+or timestamp order, or omitting any link deliberately leaves recovery
+unresolved.
+
+The deterministic crash harness closes and reopens SQLite without releasing
+owners or transitioning projections, then proves the exact running states,
+owner tuples, and dispatch observations survive. Classification leaves that
+snapshot byte-for-byte equivalent at the record level.
+
 ## Future Execution Contract
 
 The engine should eventually use a single-writer coordinator per active run:
@@ -193,7 +276,10 @@ The engine should eventually use a single-writer coordinator per active run:
 6. Mark provably stopped local work `interrupted`; mark side-effect outcome `unknown` whenever commit cannot be disproved.
 7. Resume only pending/idempotent work automatically. Unknown non-idempotent work requires explicit reconciliation or approval.
 
-The event log is historical truth; run and step states are query-efficient projections. Stage 2 exposes only the guarded atomic transition APIs specified above; runtime ownership and execution integration remain deferred.
+The event log is historical truth; run and step states are query-efficient
+projections. Stage 3 exposes guarded ownership and read-only recovery APIs;
+runtime execution integration, automatic state mutation, and resume remain
+deferred.
 
 ## Integration Boundaries
 
@@ -209,7 +295,8 @@ The event log is historical truth; run and step states are query-efficient proje
 
 | Last durable observation | Conservative classification | Automatic action |
 |---|---|---|
-| Step intent only; dispatch never recorded | `interrupted` | May resume if preconditions still hold |
+| Read-only step intent only; owner proved dead; dispatch never recorded | `interrupted` | May resume after input validation |
+| Non-read-only step intent only; owner proved dead; dispatch never recorded | `unknown` | Reconcile before replay |
 | Dispatch started; no result; operation idempotent with stable key | `unknown` until provider reconciliation | Query provider, then resume only if safe |
 | Dispatch started; no result; non-idempotent side effect | `unknown` | Stop for reconciliation/approval |
 | Local read-only process owner proved dead | `interrupted` | Safe to rerun after input validation |
@@ -223,10 +310,12 @@ Payloads and metadata must be bounded and redacted before persistence. Secrets, 
 ## Rollout
 
 1. **Stage 1:** passive schema, model types, deterministic CRUD/snapshot tests.
-2. **Stage 2 (this change):** transition contract and atomic projection/event APIs.
-3. **Stage 3:** one opt-in executor integration path with no automatic resume.
-4. **Stage 4:** conservative recovery planner and approval-gated resume.
-5. **Stage 5:** read-only CLI/TUI inspection, retention/export, and operational metrics.
+2. **Stage 2:** transition contract and atomic projection/event APIs.
+3. **Stage 3 (this change):** exact execution ownership and conservative,
+   read-only crash classification with no runtime integration.
+4. **Stage 4:** one bounded opt-in producer integration path.
+5. **Stage 5:** approval-gated resume planning and execution.
+6. **Stage 6:** read-only CLI/TUI inspection, retention/export, and operational metrics.
 
 Each stage must remain independently releasable and preserve existing behavior when unused.
 

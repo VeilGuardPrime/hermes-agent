@@ -33,7 +33,7 @@ def _run(*, state: RunState = RunState.CREATED) -> RunRecord:
     )
 
 
-def test_fresh_database_migrates_to_v2_schema(tmp_path):
+def test_fresh_database_migrates_to_current_schema(tmp_path):
     db_path = tmp_path / "durable_runs.db"
 
     with DurableRunLedger(db_path) as ledger:
@@ -46,7 +46,7 @@ def test_fresh_database_migrates_to_v2_schema(tmp_path):
         version = ledger._conn.execute("PRAGMA user_version").fetchone()[0]
         foreign_keys = ledger._conn.execute("PRAGMA foreign_keys").fetchone()[0]
 
-    assert version == 2
+    assert version == 3
     assert {"durable_runs", "durable_run_steps", "durable_run_events", "durable_run_evidence"} <= tables
     assert foreign_keys == 1
 
@@ -63,7 +63,7 @@ def test_concurrent_first_open_serializes_schema_migration(tmp_path):
     with ThreadPoolExecutor(max_workers=8) as executor:
         versions = list(executor.map(open_ledger, range(8)))
 
-    assert versions == [2] * 8
+    assert versions == [3] * 8
 
 
 def test_snapshot_round_trip_is_deterministic_and_keeps_entities_distinct(tmp_path):
@@ -246,10 +246,10 @@ def test_schema_migration_is_idempotent_and_refuses_newer_database(tmp_path):
 
     future_path = tmp_path / "future.db"
     conn = sqlite3.connect(future_path)
-    conn.execute("PRAGMA user_version=3")
+    conn.execute("PRAGMA user_version=4")
     conn.close()
 
-    with pytest.raises(RuntimeError, match="newer schema version 3"):
+    with pytest.raises(RuntimeError, match="newer schema version 4"):
         DurableRunLedger(future_path)
 
 

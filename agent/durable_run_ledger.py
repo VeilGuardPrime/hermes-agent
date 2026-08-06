@@ -18,7 +18,7 @@ from typing import Any, Optional
 from hermes_constants import get_hermes_home
 
 
-_SCHEMA_VERSION = 2
+_SCHEMA_VERSION = 3
 
 
 class RunState(str, Enum):
@@ -60,6 +60,14 @@ class EvidenceState(str, Enum):
 
 class TransitionResult(str, Enum):
     """Outcome of a guarded event-plus-projection transaction."""
+
+    APPLIED = "applied"
+    NO_OP = "no_op"
+    CONFLICT = "conflict"
+
+
+class OwnershipResult(str, Enum):
+    """Outcome of an exact, guarded ownership claim or release."""
 
     APPLIED = "applied"
     NO_OP = "no_op"
@@ -132,6 +140,20 @@ class RunRecord:
 
 
 @dataclass(frozen=True)
+class ExecutionOwner:
+    """Process identity plus a unique claim generation.
+
+    ``process_start_time`` is required for new claims because a PID alone can
+    name an unrelated process after PID reuse. It remains optional in the type
+    so migrated rows and recovery probes can represent unavailable evidence.
+    """
+
+    pid: int
+    process_start_time: Optional[int]
+    generation: str
+
+
+@dataclass(frozen=True)
 class StepRecord:
     id: str
     run_id: str
@@ -142,6 +164,7 @@ class StepRecord:
     updated_at: str
     idempotency_key: Optional[str] = None
     metadata: Mapping[str, Any] = field(default_factory=dict)
+    owner: Optional[ExecutionOwner] = None
 
 
 @dataclass(frozen=True)
@@ -247,7 +270,13 @@ _MIGRATION_2 = (
        CHECK (transition_generated IN (0, 1))""",
 )
 
-_MIGRATIONS = {1: _MIGRATION_1, 2: _MIGRATION_2}
+_MIGRATION_3 = (
+    "ALTER TABLE durable_run_steps ADD COLUMN owner_pid INTEGER",
+    "ALTER TABLE durable_run_steps ADD COLUMN owner_process_start_time INTEGER",
+    "ALTER TABLE durable_run_steps ADD COLUMN owner_generation TEXT",
+)
+
+_MIGRATIONS = {1: _MIGRATION_1, 2: _MIGRATION_2, 3: _MIGRATION_3}
 
 
 def _json_dump(value: Mapping[str, Any]) -> str:
@@ -340,12 +369,21 @@ class DurableRunLedger:
             )
 
     def create_step(self, record: StepRecord) -> None:
+        if record.owner is not None and (
+            StepState(record.state) is not StepState.RUNNING
+            or not self._valid_owner(record.owner)
+        ):
+            raise ValueError(
+                "new step ownership requires running state, pid, process start time, "
+                "and generation"
+            )
         with self._conn:
             self._conn.execute(
                 """INSERT INTO durable_run_steps
                    (id, run_id, ordinal, name, state, created_at, updated_at,
-                    idempotency_key, metadata_json)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    idempotency_key, metadata_json, owner_pid,
+                    owner_process_start_time, owner_generation)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     record.id,
                     record.run_id,
@@ -356,8 +394,114 @@ class DurableRunLedger:
                     record.updated_at,
                     record.idempotency_key,
                     _json_dump(record.metadata),
+                    record.owner.pid if record.owner is not None else None,
+                    record.owner.process_start_time if record.owner is not None else None,
+                    record.owner.generation if record.owner is not None else None,
                 ),
             )
+
+    @staticmethod
+    def _valid_owner(owner: ExecutionOwner) -> bool:
+        return (
+            type(owner.pid) is int
+            and owner.pid > 0
+            and type(owner.process_start_time) is int
+            and owner.process_start_time >= 0
+            and isinstance(owner.generation, str)
+            and bool(owner.generation)
+        )
+
+    def claim_step_ownership(
+        self, run_id: str, step_id: str, owner: ExecutionOwner
+    ) -> OwnershipResult:
+        """Claim one running step, rejecting incomplete or concurrent owners."""
+        if not self._valid_owner(owner):
+            return OwnershipResult.CONFLICT
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = self._conn.execute(
+                """SELECT state, owner_pid, owner_process_start_time, owner_generation
+                   FROM durable_run_steps WHERE run_id = ? AND id = ?""",
+                (run_id, step_id),
+            ).fetchone()
+            if row is None or row["state"] != StepState.RUNNING.value:
+                self._conn.rollback()
+                return OwnershipResult.CONFLICT
+            stored = (
+                row["owner_pid"],
+                row["owner_process_start_time"],
+                row["owner_generation"],
+            )
+            requested = (owner.pid, owner.process_start_time, owner.generation)
+            if stored == requested:
+                self._conn.commit()
+                return OwnershipResult.NO_OP
+            if stored != (None, None, None):
+                self._conn.rollback()
+                return OwnershipResult.CONFLICT
+            updated = self._conn.execute(
+                """UPDATE durable_run_steps
+                   SET owner_pid = ?, owner_process_start_time = ?, owner_generation = ?
+                   WHERE run_id = ? AND id = ? AND state = 'running'
+                     AND owner_pid IS NULL
+                     AND owner_process_start_time IS NULL
+                     AND owner_generation IS NULL""",
+                (*requested, run_id, step_id),
+            )
+            if updated.rowcount != 1:
+                self._conn.rollback()
+                return OwnershipResult.CONFLICT
+            self._conn.commit()
+            return OwnershipResult.APPLIED
+        except BaseException:
+            self._conn.rollback()
+            raise
+
+    def release_step_ownership(
+        self, run_id: str, step_id: str, owner: ExecutionOwner
+    ) -> OwnershipResult:
+        """Release only the exact process identity and claim generation."""
+        if not self._valid_owner(owner):
+            return OwnershipResult.CONFLICT
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = self._conn.execute(
+                """SELECT owner_pid, owner_process_start_time, owner_generation
+                   FROM durable_run_steps WHERE run_id = ? AND id = ?""",
+                (run_id, step_id),
+            ).fetchone()
+            if row is None:
+                self._conn.rollback()
+                return OwnershipResult.CONFLICT
+            stored = (
+                row["owner_pid"],
+                row["owner_process_start_time"],
+                row["owner_generation"],
+            )
+            if stored == (None, None, None):
+                self._conn.rollback()
+                return OwnershipResult.CONFLICT
+            requested = (owner.pid, owner.process_start_time, owner.generation)
+            if stored != requested:
+                self._conn.rollback()
+                return OwnershipResult.CONFLICT
+            updated = self._conn.execute(
+                """UPDATE durable_run_steps
+                   SET owner_pid = NULL, owner_process_start_time = NULL,
+                       owner_generation = NULL
+                   WHERE run_id = ? AND id = ?
+                     AND owner_pid = ? AND owner_process_start_time = ?
+                     AND owner_generation = ?""",
+                (run_id, step_id, *requested),
+            )
+            if updated.rowcount != 1:
+                self._conn.rollback()
+                return OwnershipResult.CONFLICT
+            self._conn.commit()
+            return OwnershipResult.APPLIED
+        except BaseException:
+            self._conn.rollback()
+            raise
 
     def append_event(self, record: EventRecord) -> None:
         if not isinstance(record.payload, Mapping):
@@ -472,6 +616,10 @@ class DurableRunLedger:
                 projection_id=step_id,
                 target_state=target_state.value,
                 run_id=event.run_id,
+                require_unowned=(
+                    expected_state is StepState.RUNNING
+                    and target_state is not StepState.RUNNING
+                ),
             )
             if duplicate is not None:
                 self._conn.commit()
@@ -485,17 +633,32 @@ class DurableRunLedger:
                 self._conn.rollback()
                 return TransitionResult.CONFLICT
             self._insert_event(event, payload_json, transition_generated=True)
-            updated = self._conn.execute(
-                """UPDATE durable_run_steps SET state = ?, updated_at = ?
-                   WHERE run_id = ? AND id = ? AND state = ?""",
-                (
-                    target_state.value,
-                    event.occurred_at,
-                    event.run_id,
-                    step_id,
-                    expected_state.value,
-                ),
-            )
+            if expected_state is StepState.RUNNING and target_state is not StepState.RUNNING:
+                updated = self._conn.execute(
+                    """UPDATE durable_run_steps
+                       SET state = ?, updated_at = ?, owner_pid = NULL,
+                           owner_process_start_time = NULL, owner_generation = NULL
+                       WHERE run_id = ? AND id = ? AND state = ?""",
+                    (
+                        target_state.value,
+                        event.occurred_at,
+                        event.run_id,
+                        step_id,
+                        expected_state.value,
+                    ),
+                )
+            else:
+                updated = self._conn.execute(
+                    """UPDATE durable_run_steps SET state = ?, updated_at = ?
+                       WHERE run_id = ? AND id = ? AND state = ?""",
+                    (
+                        target_state.value,
+                        event.occurred_at,
+                        event.run_id,
+                        step_id,
+                        expected_state.value,
+                    ),
+                )
             if updated.rowcount != 1:
                 self._conn.rollback()
                 return TransitionResult.CONFLICT
@@ -562,6 +725,7 @@ class DurableRunLedger:
         projection_id: str,
         target_state: str,
         run_id: Optional[str] = None,
+        require_unowned: bool = False,
     ) -> Optional[TransitionResult]:
         row = self._conn.execute(
             "SELECT * FROM durable_run_events WHERE id = ?", (event.id,)
@@ -583,10 +747,22 @@ class DurableRunLedger:
             ).fetchone()
         else:
             projection = self._conn.execute(
-                f"SELECT state FROM {table} WHERE run_id = ? AND id = ?",
+                f"SELECT * FROM {table} WHERE run_id = ? AND id = ?",
                 (run_id, projection_id),
             ).fetchone()
-        if event_matches and projection is not None and projection["state"] == target_state:
+        projection_matches = (
+            projection is not None
+            and projection["state"] == target_state
+            and (
+                not require_unowned
+                or (
+                    projection["owner_pid"] is None
+                    and projection["owner_process_start_time"] is None
+                    and projection["owner_generation"] is None
+                )
+            )
+        )
+        if event_matches and projection_matches:
             return TransitionResult.NO_OP
         return TransitionResult.CONFLICT
 
@@ -665,6 +841,16 @@ class DurableRunLedger:
 
     @staticmethod
     def _step_from_row(row: sqlite3.Row) -> StepRecord:
+        owner = None
+        if any(
+            row[key] is not None
+            for key in ("owner_pid", "owner_process_start_time", "owner_generation")
+        ):
+            owner = ExecutionOwner(
+                pid=row["owner_pid"],
+                process_start_time=row["owner_process_start_time"],
+                generation=row["owner_generation"],
+            )
         return StepRecord(
             id=row["id"],
             run_id=row["run_id"],
@@ -675,6 +861,7 @@ class DurableRunLedger:
             updated_at=row["updated_at"],
             idempotency_key=row["idempotency_key"],
             metadata=_json_load(row["metadata_json"]),
+            owner=owner,
         )
 
     @staticmethod

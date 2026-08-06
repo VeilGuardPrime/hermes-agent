@@ -15,6 +15,7 @@ from agent.durable_run_ledger import (
     DurableRunLedger,
     EventRecord,
     EventState,
+    ExecutionOwner,
     RunRecord,
     RunState,
     StepRecord,
@@ -187,7 +188,7 @@ def test_schema_v1_forged_transition_event_cannot_spoof_idempotent_retry(tmp_pat
             "SELECT transition_generated FROM durable_run_events WHERE id = 'event-legit'"
         ).fetchone()[0]
 
-    assert version == 2
+    assert version == 3
     assert legacy_provenance == 0
     assert forged_result is TransitionResult.CONFLICT
     assert projection_after == projection_before
@@ -257,6 +258,73 @@ def test_allowed_step_transitions_are_applied(tmp_path, source, target):
     assert snapshot.steps[0].state is target
     assert snapshot.steps[0].updated_at == "2026-08-04T10:01:00+00:00"
     assert [event.id for event in snapshot.events] == ["event-1"]
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        StepState.SUCCEEDED,
+        StepState.FAILED,
+        StepState.CANCELLED,
+        StepState.INTERRUPTED,
+        StepState.UNKNOWN,
+    ],
+)
+def test_every_running_exit_atomically_clears_ownership_and_retry_is_no_op(
+    tmp_path, target
+):
+    owner = ExecutionOwner(
+        pid=1234,
+        process_start_time=5678,
+        generation="generation-1",
+    )
+    event = _event(step_id="step-1")
+    with DurableRunLedger(tmp_path / "ledger.db") as ledger:
+        ledger.create_run(_run(RunState.RUNNING))
+        ledger.create_step(replace(_step(StepState.RUNNING), owner=owner))
+
+        first = ledger.transition_step("step-1", StepState.RUNNING, target, event)
+        retry = ledger.transition_step("step-1", StepState.RUNNING, target, event)
+        snapshot = ledger.get_snapshot("run-1")
+
+    assert first is TransitionResult.APPLIED
+    assert retry is TransitionResult.NO_OP
+    assert snapshot is not None
+    assert snapshot.steps[0].state is target
+    assert snapshot.steps[0].owner is None
+    assert len(snapshot.events) == 1
+
+
+def test_running_exit_retry_conflicts_if_cleared_owner_projection_does_not_match(
+    tmp_path,
+):
+    event = _event(step_id="step-1")
+    with DurableRunLedger(tmp_path / "ledger.db") as ledger:
+        ledger.create_run(_run(RunState.RUNNING))
+        ledger.create_step(_step(StepState.RUNNING))
+        assert (
+            ledger.transition_step(
+                "step-1", StepState.RUNNING, StepState.SUCCEEDED, event
+            )
+            is TransitionResult.APPLIED
+        )
+        with ledger._conn:
+            ledger._conn.execute(
+                """UPDATE durable_run_steps
+                   SET owner_pid = 1234, owner_process_start_time = 5678,
+                       owner_generation = 'legacy-stale-owner'
+                   WHERE run_id = 'run-1' AND id = 'step-1'"""
+            )
+
+        retry = ledger.transition_step(
+            "step-1", StepState.RUNNING, StepState.SUCCEEDED, event
+        )
+        snapshot = ledger.get_snapshot("run-1")
+
+    assert retry is TransitionResult.CONFLICT
+    assert snapshot is not None
+    assert snapshot.steps[0].owner is not None
+    assert len(snapshot.events) == 1
 
 
 @pytest.mark.parametrize(
@@ -512,6 +580,39 @@ def test_failure_after_event_insert_rolls_back_event_and_projection(tmp_path):
 
     assert snapshot is not None
     assert snapshot.run.state is RunState.CREATED
+    assert snapshot.events == ()
+
+
+def test_running_exit_failure_rolls_back_event_state_time_and_owner_clear(tmp_path):
+    owner = ExecutionOwner(
+        pid=1234,
+        process_start_time=5678,
+        generation="generation-1",
+    )
+    with DurableRunLedger(tmp_path / "ledger.db") as ledger:
+        ledger.create_run(_run(RunState.RUNNING))
+        ledger.create_step(replace(_step(StepState.RUNNING), owner=owner))
+        ledger._conn.execute(
+            """CREATE TRIGGER fail_step_projection_update
+               BEFORE UPDATE ON durable_run_steps
+               BEGIN SELECT RAISE(ABORT, 'injected step projection failure'); END"""
+        )
+
+        with pytest.raises(
+            sqlite3.IntegrityError, match="injected step projection failure"
+        ):
+            ledger.transition_step(
+                "step-1",
+                StepState.RUNNING,
+                StepState.SUCCEEDED,
+                _event(step_id="step-1"),
+            )
+        snapshot = ledger.get_snapshot("run-1")
+
+    assert snapshot is not None
+    assert snapshot.steps[0].state is StepState.RUNNING
+    assert snapshot.steps[0].updated_at == "2026-08-04T10:00:00+00:00"
+    assert snapshot.steps[0].owner == owner
     assert snapshot.events == ()
 
 

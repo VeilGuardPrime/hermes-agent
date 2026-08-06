@@ -67,7 +67,7 @@
 **Verification:**
 `uv run --extra dev pytest -q tests/agent/test_durable_run_ledger.py tests/agent/test_durable_run_transitions.py`
 
-## Stage 3: Ownership and Crash Reconciliation
+## Stage 3: Ownership and Crash Reconciliation (implemented)
 
 ### Task 3.1: Persist execution ownership
 
@@ -94,6 +94,18 @@
 5. Never recommend replay for unknown non-idempotent effects.
 6. Add a standalone SQLite harness that simulates an unclean stop and asserts exact surviving states.
 
+**Implemented scope:** Schema v3 persists exact step ownership as process ID,
+process start-time fingerprint, and caller-supplied generation. Guarded
+claim/release APIs reject incomplete, concurrent, stale, and unprovable
+already-unowned release identities. Every transition out of `running`,
+including `interrupted` and `unknown`, atomically clears ownership. The
+standalone classifier returns typed proposals only; unresolved dispatch always
+requires reconciliation, and it does not open or mutate the ledger, replay
+work, or integrate an executor.
+
+**Verification:**
+`scripts/run_tests.sh tests/agent/test_durable_run_ledger.py tests/agent/test_durable_run_transitions.py tests/agent/test_durable_run_recovery.py -q`
+
 ## Stage 4: Integrate One Bounded Producer
 
 ### Task 4.1: Select and document the first producer
@@ -116,7 +128,11 @@
 
 **Steps:**
 1. Add configuration through existing `config.yaml` conventions, default off.
-2. Persist run/step intent before dispatch and result/evidence after return.
+2. Persist run/step intent before dispatch. After return, persist each committed
+   `effect.result` with an exact string `payload.dispatch_event_id` naming its
+   `effect.dispatched` event, then persist verified evidence whose `event_id`
+   names that exact result and whose run/step IDs match. Do not infer linkage
+   from timestamps or step-level association.
 3. Wrap passive observation failures so they do not alter executor behavior.
 4. Test enabled, disabled, storage-failure, and restart-interruption paths using real temp storage.
 5. Verify prompt bytes and model tool schema are unchanged.
