@@ -74,6 +74,8 @@ _records_lock = threading.Lock()
 _records: Dict[str, Dict[str, Any]] = {}
 
 _DEFAULT_MAX_ASYNC_CHILDREN = 3
+_PRIVATE_CHILD_MAPPING_MAX_COUNT = 64
+_PRIVATE_CHILD_MAPPING_MAX_BYTES = 8 * 1024
 # How many completed records to retain for status queries before pruning.
 _MAX_RETAINED_COMPLETED = 50
 _DURABLE_RETENTION_SECONDS = 7 * 24 * 60 * 60
@@ -158,11 +160,11 @@ def _initialize_schema(conn: sqlite3.Connection) -> None:
             task_json TEXT,
             delivery_claim TEXT,
             delivery_claimed_at REAL,
-            origin_session_id TEXT NOT NULL DEFAULT ''
+            origin_session_id TEXT NOT NULL DEFAULT '',
+            child_subagent_ids_json TEXT
         )"""
     )
-    columns = {row[1] for row in conn.execute("PRAGMA table_info(async_delegations)")}
-    for name, sql_type in (
+    additive_columns = (
         ("owner_pid", "INTEGER"),
         ("owner_started_at", "INTEGER"),
         ("task_json", "TEXT"),
@@ -173,9 +175,31 @@ def _initialize_schema(conn: sqlite3.Connection) -> None:
         # completions recovered after a process restart are unroutable on
         # api_server (the in-memory record that carried it is gone).
         ("origin_session_id", "TEXT"),
-    ):
-        if name not in columns:
-            conn.execute(f"ALTER TABLE async_delegations ADD COLUMN {name} {sql_type}")
+        ("child_subagent_ids_json", "TEXT"),
+    )
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(async_delegations)")}
+    if all(name in columns for name, _sql_type in additive_columns):
+        return
+
+    # Serialize additive migration across processes. The initial PRAGMA keeps
+    # current-schema connections on the lock-free fast path; once a migration
+    # is needed, BEGIN IMMEDIATE establishes the database-wide writer lock and
+    # the second PRAGMA prevents a waiter from repeating another process's DDL.
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        columns = {
+            row[1] for row in conn.execute("PRAGMA table_info(async_delegations)")
+        }
+        for name, sql_type in additive_columns:
+            if name not in columns:
+                conn.execute(
+                    f"ALTER TABLE async_delegations ADD COLUMN {name} {sql_type}"
+                )
+        conn.commit()
+    except Exception:
+        if conn.in_transaction:
+            conn.rollback()
+        raise
 
 
 @contextmanager
@@ -197,6 +221,47 @@ def _transaction() -> Iterator[sqlite3.Connection]:
         conn.close()
 
 
+def _normalize_private_child_mapping(value: object) -> Optional[str]:
+    """Validate the already-admitted bounded mapping without exposing it."""
+    if not isinstance(value, bytes) or not 0 < len(value) <= _PRIVATE_CHILD_MAPPING_MAX_BYTES:
+        return None
+    try:
+        decoded = value.decode("utf-8")
+        mapping = json.loads(decoded)
+        if not isinstance(mapping, list) or not 0 < len(mapping) <= _PRIVATE_CHILD_MAPPING_MAX_COUNT:
+            return None
+        seen_indices = set()
+        seen_ids = set()
+        for item in mapping:
+            if not isinstance(item, dict) or set(item) != {"task_index", "subagent_id"}:
+                return None
+            task_index = item["task_index"]
+            subagent_id = item["subagent_id"]
+            if (
+                type(task_index) is not int
+                or task_index < 0
+                or task_index in seen_indices
+                or not isinstance(subagent_id, str)
+                or not subagent_id
+                or subagent_id in seen_ids
+            ):
+                return None
+            seen_indices.add(task_index)
+            seen_ids.add(subagent_id)
+        canonical = json.dumps(
+            mapping,
+            allow_nan=False,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        if canonical.encode("utf-8") != value:
+            return None
+        return decoded
+    except (UnicodeError, TypeError, ValueError):
+        return None
+
+
 def _persist_dispatch(record: Dict[str, Any]) -> None:
     now = time.time()
     try:
@@ -215,15 +280,29 @@ def _persist_dispatch(record: Dict[str, Any]) -> None:
                (delegation_id, origin_session, origin_ui_session_id,
                 parent_session_id, state, dispatched_at, updated_at,
                 delivery_state, delivery_attempts, owner_pid,
-                owner_started_at, task_json, origin_session_id)
-               VALUES (?, ?, ?, ?, 'running', ?, ?, 'pending', 0, ?, ?, ?, ?)""",
+                owner_started_at, task_json, origin_session_id,
+                child_subagent_ids_json)
+               VALUES (?, ?, ?, ?, 'running', ?, ?, 'pending', 0, ?, ?, ?, ?, ?)""",
             (record["delegation_id"], record.get("session_key", ""),
              record.get("origin_ui_session_id", ""), record.get("parent_session_id"),
              record["dispatched_at"], now, __import__("os").getpid(),
              owner_started_at, json.dumps(task_payload),
-             record.get("origin_session_id", "")),
+             record.get("origin_session_id", ""),
+             record.get("_child_subagent_ids")),
         )
-    _prune_durable_records()
+    try:
+        _prune_durable_records()
+    except Exception:  # noqa: BLE001 — retention cannot undo a committed dispatch
+        logger.warning("Async delegation durable retention pruning failed")
+
+
+def _pop_record_if_same(delegation_id: str, record: Dict[str, Any]) -> bool:
+    """Remove a provisional record without touching a replacement."""
+    with _records_lock:
+        if _records.get(delegation_id) is not record:
+            return False
+        _records.pop(delegation_id)
+        return True
 
 
 def _delete_durable_delegation(delegation_id: str) -> None:
@@ -776,7 +855,14 @@ def dispatch_async_delegation(
             }
         _records[delegation_id] = record
 
-    _persist_dispatch(record)
+    try:
+        _persist_dispatch(record)
+    except Exception:  # noqa: BLE001 — caller can fall back synchronously
+        _pop_record_if_same(delegation_id, record)
+        return {
+            "status": "rejected",
+            "error": "Failed to persist async delegation; run this task synchronously.",
+        }
     executor = _get_executor(max_async_children)
 
     def _worker() -> None:
@@ -803,9 +889,8 @@ def dispatch_async_delegation(
         # get_hermes_home() under the right profile.
         executor.submit(propagate_context_to_thread(_worker))
     except Exception as exc:  # pragma: no cover — pool submit failure is rare
-        with _records_lock:
-            _records.pop(delegation_id, None)
-        _delete_durable_delegation(delegation_id)
+        if _pop_record_if_same(delegation_id, record):
+            _delete_durable_delegation(delegation_id)
         return {
             "status": "rejected",
             "error": f"Failed to schedule async delegation: {exc}",
@@ -945,6 +1030,7 @@ def dispatch_async_delegation_batch(
     max_async_children: int = _DEFAULT_MAX_ASYNC_CHILDREN,
     delegation_id: Optional[str] = None,
     progress_fn: Optional[Callable[[], tuple]] = None,
+    _child_subagent_ids: Optional[bytes] = None,
 ) -> Dict[str, Any]:
     """Dispatch a WHOLE fan-out batch as ONE background unit.
 
@@ -995,6 +1081,9 @@ def dispatch_async_delegation_batch(
         "_progress_ts": dispatched_at,
         "_interrupted_at": None,
     }
+    private_child_mapping = _normalize_private_child_mapping(_child_subagent_ids)
+    if private_child_mapping is not None:
+        record["_child_subagent_ids"] = private_child_mapping
     with _records_lock:
         running = sum(
             1 for r in _records.values()
@@ -1012,7 +1101,14 @@ def dispatch_async_delegation_batch(
             }
         _records[delegation_id] = record
 
-    _persist_dispatch(record)
+    try:
+        _persist_dispatch(record)
+    except Exception:  # noqa: BLE001 — caller can fall back synchronously
+        _pop_record_if_same(delegation_id, record)
+        return {
+            "status": "rejected",
+            "error": "Failed to persist async delegation batch; run these tasks synchronously.",
+        }
     executor = _get_executor(max_async_children)
 
     def _worker() -> None:
@@ -1044,9 +1140,8 @@ def dispatch_async_delegation_batch(
         # Propagate the dispatching profile to the detached batch children.
         executor.submit(propagate_context_to_thread(_worker))
     except Exception as exc:  # pragma: no cover
-        with _records_lock:
-            _records.pop(delegation_id, None)
-        _delete_durable_delegation(delegation_id)
+        if _pop_record_if_same(delegation_id, record):
+            _delete_durable_delegation(delegation_id)
         return {
             "status": "rejected",
             "error": f"Failed to schedule async delegation batch: {exc}",

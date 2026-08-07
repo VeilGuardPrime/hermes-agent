@@ -2110,6 +2110,29 @@ def _apply_summary_budget(results: List[Dict[str, Any]], parent_agent) -> None:
         )
 
 
+def _register_durable_finalization_proof(child, result, proof) -> None:
+    """Privately bind one exact normalized result identity to its source proof."""
+    observer = getattr(child, "_durable_delegation_observer", None)
+    if observer is None:
+        return
+    try:
+        if not observer.active:
+            return
+        method_name = {
+            "callable_exited": "register_callable_exited",
+            "inner_submit_rejected": "register_inner_submit_rejected",
+            "host_wait_timeout": "register_host_wait_timeout",
+        }.get(getattr(proof, "value", ""))
+        register = getattr(observer, method_name, None) if method_name else None
+        if register is None:
+            return
+        register(result)
+        if observer.active:
+            child._durable_delegation_finalization = (result, proof)
+    except Exception:
+        logger.warning("delegation observer disabled at proof (unexpected_error)")
+
+
 def _run_single_child(
     task_index: int,
     goal: str,
@@ -2126,6 +2149,14 @@ def _run_single_child(
     Returns a structured result dict.
     """
     child_start = time.monotonic()
+
+    observer = getattr(child, "_durable_delegation_observer", None)
+    if observer is not None:
+        try:
+            if observer.active:
+                observer.start_and_claim()
+        except Exception:
+            logger.warning("delegation observer disabled at start (unexpected_error)")
 
     # Get the progress callback from the child agent
     child_progress_cb = getattr(child, "tool_progress_callback", None)
@@ -2369,12 +2400,25 @@ def _run_single_child(
                 )
 
         _child_context = contextvars.copy_context()
-        _child_future = _timeout_executor.submit(
-            _child_context.run,
-            _run_with_thread_capture,
-        )
+        _inner_submit_rejected = False
+        if observer is not None:
+            try:
+                if observer.active:
+                    observer.record_dispatch()
+            except Exception:
+                logger.warning("delegation observer disabled at dispatch (unexpected_error)")
+        try:
+            _child_future = _timeout_executor.submit(
+                _child_context.run,
+                _run_with_thread_capture,
+            )
+        except Exception:
+            _inner_submit_rejected = True
+            raise
+        _callable_exited = False
         try:
             result = _child_future.result(timeout=child_timeout)
+            _callable_exited = True
         except Exception as _timeout_exc:
             # No consumer boundary remains once this owner stops waiting for
             # the child. Close acceptance before any completion callback and
@@ -2391,6 +2435,20 @@ def _run_single_child(
                 pass
 
             is_timeout = isinstance(_timeout_exc, (FuturesTimeoutError, TimeoutError))
+            # A callable may itself raise TimeoutError. Identity with the
+            # future's stored exception proves callable exit; otherwise this
+            # is the host wait boundary even if the future completes in the
+            # narrow race after result(timeout=...) raised.
+            _callable_exception = False
+            if _child_future.done():
+                try:
+                    _callable_exception = _child_future.exception(timeout=0) is _timeout_exc
+                except Exception:
+                    pass
+            _host_wait_timed_out = is_timeout and not _callable_exception
+            # A TimeoutError raised by the callable is an ordinary proved
+            # callable failure, not a host wait timeout.
+            is_timeout = _host_wait_timed_out
             duration = round(time.monotonic() - child_start, 2)
             logger.warning(
                 "Subagent %d %s after %.1fs",
@@ -2488,6 +2546,20 @@ def _run_single_child(
                 _error_entry["error"] += (
                     " [steer did not land before the subagent stopped: "
                     f"{_late_pending_steer}]"
+                )
+            if observer is not None and (
+                _host_wait_timed_out or _callable_exception
+            ):
+                from agent.durable_run_delegation_observer import FinalizationProof
+
+                _register_durable_finalization_proof(
+                    child,
+                    _error_entry,
+                    (
+                        FinalizationProof.HOST_WAIT_TIMEOUT
+                        if _host_wait_timed_out
+                        else FinalizationProof.CALLABLE_EXITED
+                    ),
                 )
             return _error_entry
         finally:
@@ -2739,6 +2811,12 @@ def _run_single_child(
             except Exception as e:
                 logger.debug("Progress callback completion failed: %s", e)
 
+        if observer is not None:
+            from agent.durable_run_delegation_observer import FinalizationProof
+
+            _register_durable_finalization_proof(
+                child, entry, FinalizationProof.CALLABLE_EXITED
+            )
         return entry
 
     except Exception as exc:
@@ -2772,6 +2850,18 @@ def _run_single_child(
             _error_entry["error"] += (
                 " [steer did not land before the subagent stopped: "
                 f"{_late_pending_steer}]"
+            )
+        if observer is not None and locals().get("_inner_submit_rejected") is True:
+            from agent.durable_run_delegation_observer import FinalizationProof
+
+            _register_durable_finalization_proof(
+                child, _error_entry, FinalizationProof.INNER_SUBMIT_REJECTED
+            )
+        elif observer is not None and locals().get("_callable_exited") is True:
+            from agent.durable_run_delegation_observer import FinalizationProof
+
+            _register_durable_finalization_proof(
+                child, _error_entry, FinalizationProof.CALLABLE_EXITED
             )
         return _error_entry
 
@@ -2976,7 +3066,44 @@ def _finalize_child_results(
     """Apply host-owned summary, memory, hook, and cost contracts once."""
     with _parent_finalization_lock(parent_agent):
         _apply_summary_budget(results, parent_agent)
-        child_by_index = {index: child for index, _task, child in children}
+        child_index_counts: Dict[int, int] = {}
+        child_by_index = {}
+        for index, _task, child in children:
+            if type(index) is int and 0 <= index < len(task_list):
+                child_index_counts[index] = child_index_counts.get(index, 0) + 1
+                child_by_index[index] = child
+        result_index_counts: Dict[int, int] = {}
+        for entry in results:
+            index = entry.get("task_index")
+            if type(index) is int and index in child_by_index:
+                result_index_counts[index] = result_index_counts.get(index, 0) + 1
+
+        # Durable convergence precedes memory and subagent_stop, but requires
+        # both strict unique task-index pairing and the exact private result
+        # identity registered at a source boundary inside _run_single_child.
+        for entry in results:
+            index = entry.get("task_index")
+            if (
+                type(index) is not int
+                or child_index_counts.get(index) != 1
+                or result_index_counts.get(index) != 1
+            ):
+                continue
+            child = child_by_index[index]
+            observer = getattr(child, "_durable_delegation_observer", None)
+            registered = getattr(child, "_durable_delegation_finalization", None)
+            if (
+                observer is None
+                or not isinstance(registered, tuple)
+                or len(registered) != 2
+                or registered[0] is not entry
+            ):
+                continue
+            try:
+                if observer.active:
+                    observer.finalize(entry, registered[1])
+            except Exception:
+                logger.warning("delegation observer disabled at finalize (unexpected_error)")
 
         if parent_agent and getattr(parent_agent, "_memory_manager", None):
             for entry in results:
@@ -3710,6 +3837,7 @@ def delegate_task(
             # returned delegation_id matches cache/delegation/live/<id>/.
             delegation_id=live_deleg_id or observer_aggregate_id,
             progress_fn=_batch_progress,
+            _child_subagent_ids=_observer_child_mapping,
         )
 
         if dispatch.get("status") == "dispatched":

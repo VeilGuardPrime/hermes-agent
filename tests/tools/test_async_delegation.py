@@ -6,17 +6,72 @@ formatting, capacity rejection, and crash handling.
 """
 
 import json
+import multiprocessing
 import os
 import queue
+import sqlite3
 import subprocess
 import sys
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
 from tools import async_delegation as ad
 from tools.process_registry import process_registry, format_process_notification
+
+
+def _migration_race_worker(db_path, barrier, reports, delegation_id):
+    """Make both processes observe the missing column before either migrates."""
+    ad._db_path = lambda: Path(db_path)
+    original_connect = ad.sqlite3.connect
+    first_connection = True
+
+    class SynchronizedSchemaConnection(sqlite3.Connection):
+        synchronized = False
+
+        def execute(self, sql, parameters=()):
+            cursor = super().execute(sql, parameters)
+            if (
+                not self.synchronized
+                and sql.strip().upper() == "PRAGMA TABLE_INFO(ASYNC_DELEGATIONS)"
+            ):
+                self.synchronized = True
+                barrier.wait(timeout=10)
+            return cursor
+
+    def synchronized_connect(*args, **kwargs):
+        nonlocal first_connection
+        if first_connection:
+            first_connection = False
+            kwargs["factory"] = SynchronizedSchemaConnection
+        return original_connect(*args, **kwargs)
+
+    ad.sqlite3.connect = synchronized_connect
+    result = ad.dispatch_async_delegation_batch(
+        goals=[delegation_id],
+        context=None,
+        toolsets=None,
+        role="leaf",
+        model="m",
+        session_key="",
+        runner=lambda: {
+            "results": [{"status": "completed", "summary": delegation_id}]
+        },
+        max_async_children=1,
+        delegation_id=delegation_id,
+    )
+    deadline = time.monotonic() + 10
+    while ad.active_count() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    reports.put(
+        {
+            "result": result,
+            "active_count": ad.active_count(),
+            "record_status": ad._records.get(delegation_id, {}).get("status"),
+        }
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -95,6 +150,311 @@ def test_active_for_session_counts_every_live_delegation_state():
     assert ad.active_for_session("desktop-sid") == 3
     assert ad.active_for_session("other-sid") == 1
     assert ad.active_for_session("") == 0
+
+
+def test_batch_child_mapping_is_persisted_but_never_public(monkeypatch, tmp_path):
+    db_path = tmp_path / "state.db"
+    monkeypatch.setattr(ad, "_db_path", lambda: db_path)
+    mapping = b'[{"subagent_id":"sa-0","task_index":0}]'
+
+    res = ad.dispatch_async_delegation_batch(
+        goals=["g"], context=None, toolsets=None, role="leaf", model="m",
+        session_key="session",
+        runner=lambda: {"results": [{"status": "completed", "summary": "done"}]},
+        max_async_children=1, delegation_id="deleg-private-mapping",
+        _child_subagent_ids=mapping,
+    )
+    event = _drain_for(res["delegation_id"])
+
+    with sqlite3.connect(db_path) as conn:
+        stored = conn.execute(
+            "SELECT child_subagent_ids_json FROM async_delegations WHERE delegation_id=?",
+            (res["delegation_id"],),
+        ).fetchone()[0]
+    assert stored == mapping.decode("utf-8")
+    listed = next(
+        item for item in ad.list_async_delegations()
+        if item["delegation_id"] == res["delegation_id"]
+    )
+    assert "_child_subagent_ids" not in listed
+    assert "child_subagent_ids_json" not in listed
+    assert event is not None
+    assert "_child_subagent_ids" not in event
+    assert "child_subagent_ids_json" not in event
+    assert set(res) == {"status", "delegation_id"}
+
+
+@pytest.mark.parametrize(
+    "mapping",
+    [
+        b"[]",
+        b"x" * 8193,
+        json.dumps(
+            [{"task_index": index, "subagent_id": f"sa-{index}"} for index in range(65)],
+            separators=(",", ":"), sort_keys=True,
+        ).encode(),
+    ],
+)
+def test_invalid_private_mapping_is_not_persisted_and_dispatch_is_unchanged(
+    monkeypatch, tmp_path, mapping
+):
+    db_path = tmp_path / "state.db"
+    monkeypatch.setattr(ad, "_db_path", lambda: db_path)
+    res = ad.dispatch_async_delegation_batch(
+        goals=["g"], context=None, toolsets=None, role="leaf", model=None,
+        session_key="", runner=lambda: {"results": []}, max_async_children=1,
+        _child_subagent_ids=mapping,
+    )
+    assert res["status"] == "dispatched"
+    _drain_for(res["delegation_id"])
+    with sqlite3.connect(db_path) as conn:
+        stored = conn.execute(
+            "SELECT child_subagent_ids_json FROM async_delegations WHERE delegation_id=?",
+            (res["delegation_id"],),
+        ).fetchone()[0]
+    assert stored is None
+
+
+def test_schema_migrates_existing_async_delegation_table_for_private_mapping(
+    monkeypatch, tmp_path
+):
+    db_path = tmp_path / "state.db"
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "CREATE TABLE async_delegations (delegation_id TEXT PRIMARY KEY, "
+            "origin_session TEXT NOT NULL, state TEXT NOT NULL, dispatched_at REAL NOT NULL, "
+            "updated_at REAL NOT NULL)"
+        )
+    monkeypatch.setattr(ad, "_db_path", lambda: db_path)
+    with ad._transaction() as conn:
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(async_delegations)")}
+    assert "child_subagent_ids_json" in columns
+
+
+def test_current_schema_initialization_keeps_write_lock_fast_path(monkeypatch, tmp_path):
+    db_path = tmp_path / "state.db"
+    monkeypatch.setattr(ad, "_db_path", lambda: db_path)
+    with ad._transaction():
+        pass
+
+    statements = []
+    conn = sqlite3.connect(db_path, timeout=10)
+    conn.set_trace_callback(statements.append)
+    try:
+        ad._initialize_schema(conn)
+    finally:
+        conn.close()
+
+    assert not any(statement == "BEGIN IMMEDIATE" for statement in statements)
+
+
+def test_additive_schema_migration_rolls_back_and_cleans_transaction(tmp_path):
+    db_path = tmp_path / "state.db"
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "CREATE TABLE async_delegations (delegation_id TEXT PRIMARY KEY, "
+            "origin_session TEXT NOT NULL, state TEXT NOT NULL, dispatched_at REAL NOT NULL, "
+            "updated_at REAL NOT NULL)"
+        )
+
+    class FailingMigrationConnection(sqlite3.Connection):
+        def execute(self, sql, parameters=()):
+            if sql.startswith("ALTER TABLE") and "child_subagent_ids_json" in sql:
+                raise sqlite3.OperationalError("injected migration failure")
+            return super().execute(sql, parameters)
+
+    conn = sqlite3.connect(db_path, timeout=10, factory=FailingMigrationConnection)
+    try:
+        with pytest.raises(sqlite3.OperationalError, match="injected migration failure"):
+            ad._initialize_schema(conn)
+        assert conn.in_transaction is False
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(async_delegations)")}
+    finally:
+        conn.close()
+
+    assert columns == {
+        "delegation_id",
+        "origin_session",
+        "state",
+        "dispatched_at",
+        "updated_at",
+    }
+
+
+def test_additive_schema_migration_respects_sqlite_lock_timeout(tmp_path):
+    db_path = tmp_path / "state.db"
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "CREATE TABLE async_delegations (delegation_id TEXT PRIMARY KEY, "
+            "origin_session TEXT NOT NULL, state TEXT NOT NULL, dispatched_at REAL NOT NULL, "
+            "updated_at REAL NOT NULL)"
+        )
+
+    holder = sqlite3.connect(db_path, timeout=10)
+    contender = sqlite3.connect(db_path, timeout=0.05)
+    try:
+        holder.execute("BEGIN IMMEDIATE")
+        started = time.monotonic()
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            ad._initialize_schema(contender)
+        elapsed = time.monotonic() - started
+        assert elapsed < 1
+        assert contender.in_transaction is False
+    finally:
+        contender.close()
+        holder.rollback()
+        holder.close()
+
+    with sqlite3.connect(db_path) as conn:
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(async_delegations)")}
+    assert "child_subagent_ids_json" not in columns
+
+
+def test_multiprocess_additive_migration_race_persists_both_dispatches(tmp_path):
+    db_path = tmp_path / "state.db"
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            """CREATE TABLE async_delegations (
+                delegation_id TEXT PRIMARY KEY,
+                origin_session TEXT NOT NULL,
+                origin_ui_session_id TEXT NOT NULL DEFAULT '',
+                parent_session_id TEXT,
+                state TEXT NOT NULL,
+                dispatched_at REAL NOT NULL,
+                completed_at REAL,
+                updated_at REAL NOT NULL,
+                event_json TEXT,
+                result_json TEXT,
+                delivery_state TEXT NOT NULL DEFAULT 'pending',
+                delivery_attempts INTEGER NOT NULL DEFAULT 0,
+                delivered_at REAL,
+                owner_pid INTEGER,
+                owner_started_at INTEGER,
+                task_json TEXT,
+                delivery_claim TEXT,
+                delivery_claimed_at REAL,
+                origin_session_id TEXT NOT NULL DEFAULT ''
+            )"""
+        )
+
+    context = multiprocessing.get_context("spawn")
+    barrier = context.Barrier(2)
+    reports = context.Queue()
+    ids = ("deleg-migration-a", "deleg-migration-b")
+    processes = [
+        context.Process(
+            target=_migration_race_worker,
+            args=(str(db_path), barrier, reports, delegation_id),
+        )
+        for delegation_id in ids
+    ]
+    for process in processes:
+        process.start()
+    for process in processes:
+        process.join(timeout=20)
+        assert process.exitcode == 0
+
+    outcomes = [reports.get(timeout=5) for _ in processes]
+    assert {outcome["result"]["status"] for outcome in outcomes} == {"dispatched"}
+    assert all(outcome["active_count"] == 0 for outcome in outcomes)
+    assert all(outcome["record_status"] == "completed" for outcome in outcomes)
+
+    with sqlite3.connect(db_path) as conn:
+        columns = [row[1] for row in conn.execute("PRAGMA table_info(async_delegations)")]
+        rows = conn.execute(
+            "SELECT delegation_id FROM async_delegations ORDER BY delegation_id"
+        ).fetchall()
+    assert columns.count("child_subagent_ids_json") == 1
+    assert rows == [(ids[0],), (ids[1],)]
+
+
+@pytest.mark.parametrize("is_batch", [False, True], ids=["single", "batch"])
+def test_persistence_failure_rejects_without_executor_or_ghost(
+    monkeypatch, tmp_path, caplog, is_batch
+):
+    db_path = tmp_path / "state.db"
+    monkeypatch.setattr(ad, "_db_path", lambda: db_path)
+    with ad._transaction():
+        pass
+
+    delegation_id = "deleg-persist-failure"
+    monkeypatch.setattr(ad, "_new_delegation_id", lambda: delegation_id)
+    monkeypatch.setattr(
+        ad,
+        "_persist_dispatch",
+        lambda _record: (_ for _ in ()).throw(
+            sqlite3.OperationalError("secret-token-persistence-failure")
+        ),
+    )
+    executor_requested = False
+    runner_called = False
+
+    def unexpected_executor(_max_workers):
+        nonlocal executor_requested
+        executor_requested = True
+        raise AssertionError("executor must not be requested")
+
+    def runner():
+        nonlocal runner_called
+        runner_called = True
+        return {"status": "completed"}
+
+    monkeypatch.setattr(ad, "_get_executor", unexpected_executor)
+    common = {
+        "context": None,
+        "toolsets": None,
+        "role": "leaf",
+        "model": "m",
+        "session_key": "",
+        "runner": runner,
+        "max_async_children": 1,
+    }
+    if is_batch:
+        result = ad.dispatch_async_delegation_batch(
+            goals=["g"], delegation_id=delegation_id, **common
+        )
+    else:
+        result = ad.dispatch_async_delegation(goal="g", **common)
+
+    assert result["status"] == "rejected"
+    assert "synchronously" in result["error"]
+    assert "secret-token" not in result["error"]
+    assert "secret-token" not in caplog.text
+    assert executor_requested is False
+    assert runner_called is False
+    assert ad.active_count() == 0
+    assert delegation_id not in ad._records
+    with sqlite3.connect(db_path) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM async_delegations").fetchone()[0] == 0
+
+
+def test_prune_failure_does_not_reject_committed_dispatch(monkeypatch, tmp_path, caplog):
+    db_path = tmp_path / "state.db"
+    monkeypatch.setattr(ad, "_db_path", lambda: db_path)
+    monkeypatch.setattr(
+        ad,
+        "_prune_durable_records",
+        lambda: (_ for _ in ()).throw(RuntimeError("secret-prune-detail")),
+    )
+
+    result = ad.dispatch_async_delegation(
+        goal="g",
+        context=None,
+        toolsets=None,
+        role="leaf",
+        model="m",
+        session_key="",
+        runner=lambda: {"status": "completed", "summary": "done"},
+        max_async_children=1,
+    )
+    assert result["status"] == "dispatched"
+    assert _drain_for(result["delegation_id"]) is not None
+    assert "secret-prune-detail" not in caplog.text
+    with sqlite3.connect(db_path) as conn:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM async_delegations WHERE delegation_id=?",
+            (result["delegation_id"],),
+        ).fetchone()[0] == 1
 
 
 def test_dispatch_returns_immediately_without_blocking():

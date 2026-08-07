@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import builtins
+import copy
 import json
 import os
+from concurrent.futures import Future, TimeoutError as FuturesTimeoutError
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -579,6 +581,10 @@ def test_enabled_background_uses_observer_aggregate_as_public_delegation_id(
     )
 
     assert dispatch_calls[0]["delegation_id"] == aggregate_id
+    private_mapping = json.loads(dispatch_calls[0]["_child_subagent_ids"])
+    assert private_mapping == [
+        {"task_index": 0, "subagent_id": children[0]._subagent_id}
+    ]
     assert result == {
         "status": "dispatched",
         "mode": "background",
@@ -697,3 +703,711 @@ def test_disabled_delegate_task_has_zero_observer_footprint_and_exact_result(
     assert not hasattr(children[0], "_durable_delegation_observer_candidate")
     for suffix in ("", "-wal", "-shm"):
         assert not Path(f"{profile / 'durable_runs.db'}{suffix}").exists()
+
+
+def test_finalizer_requires_unique_index_and_exact_registered_identity(monkeypatch):
+    from agent.durable_run_delegation_observer import FinalizationProof
+    from hermes_cli import plugins
+
+    events = []
+
+    class Observer:
+        active = True
+
+        def register_callable_exited(self, result):
+            events.append(("register", result))
+
+        def finalize(self, result, proof):
+            events.append(("finalize", result, proof))
+
+    children = []
+    results = []
+    for index in range(2):
+        child = _Child(f"proof-{index}")
+        child._durable_delegation_observer = Observer()
+        result = {
+            "task_index": index,
+            "status": "completed",
+            "summary": "ok",
+            "api_calls": 1,
+            "duration_seconds": 0.1,
+        }
+        delegate._register_durable_finalization_proof(
+            child, result, FinalizationProof.CALLABLE_EXITED
+        )
+        children.append((index, {"goal": "g"}, child))
+        results.append(result)
+
+    monkeypatch.setattr(
+        plugins,
+        "invoke_hook",
+        lambda *_args, **kwargs: events.append(("hook", kwargs["child_session_id"])),
+    )
+    delegate._finalize_child_results(
+        [results[0], copy.copy(results[1])],
+        [{"goal": "g"}, {"goal": "g"}],
+        children,
+        _parent(),
+    )
+
+    finalizations = [event for event in events if event[0] == "finalize"]
+    assert finalizations == [
+        ("finalize", results[0], FinalizationProof.CALLABLE_EXITED)
+    ]
+    assert events.index(finalizations[0]) < next(
+        index for index, event in enumerate(events) if event[0] == "hook"
+    )
+
+
+@pytest.mark.parametrize("invalid_index", [True, -1, 2, "0", None])
+def test_finalizer_skips_invalid_task_indices(invalid_index):
+    from agent.durable_run_delegation_observer import FinalizationProof
+
+    observer = Mock(active=True)
+    child = _Child("invalid")
+    child._durable_delegation_observer = observer
+    exact = {"task_index": 0, "status": "completed", "summary": "ok"}
+    delegate._register_durable_finalization_proof(
+        child, exact, FinalizationProof.CALLABLE_EXITED
+    )
+    invalid = dict(exact)
+    invalid["task_index"] = invalid_index
+
+    delegate._finalize_child_results([invalid], [{"goal": "g"}], [(0, {}, child)], None)
+
+    observer.finalize.assert_not_called()
+
+
+def test_duplicate_exact_result_reference_is_ambiguous_and_not_finalized():
+    from agent.durable_run_delegation_observer import FinalizationProof
+
+    observer = Mock(active=True)
+    child = _Child("duplicate")
+    child._durable_delegation_observer = observer
+    exact = {"task_index": 0, "status": "completed", "summary": "ok"}
+    delegate._register_durable_finalization_proof(
+        child, exact, FinalizationProof.CALLABLE_EXITED
+    )
+
+    delegate._finalize_child_results(
+        [exact, exact], [{"goal": "g"}], [(0, {}, child)], None
+    )
+
+    observer.finalize.assert_not_called()
+
+
+def test_finalizer_skips_matching_child_and_result_index_outside_task_list():
+    from agent.durable_run_delegation_observer import FinalizationProof
+
+    observer = Mock(active=True)
+    child = _Child("out-of-range")
+    child._durable_delegation_observer = observer
+    exact = {"task_index": 7, "status": "completed", "summary": "ok"}
+    delegate._register_durable_finalization_proof(
+        child, exact, FinalizationProof.CALLABLE_EXITED
+    )
+
+    delegate._finalize_child_results(
+        [exact], [{"goal": "only task"}], [(7, {}, child)], None
+    )
+
+    observer.finalize.assert_not_called()
+
+
+class _RuntimeChild(_Child):
+    def __init__(self, subagent_id: str, run):
+        super().__init__(subagent_id)
+        self.run_conversation = run
+        self._delegate_depth = 1
+        self._parent_subagent_id = None
+        self._delegate_saved_tool_names = []
+        self._credential_pool = None
+        self.model = "test-model"
+        self.session_prompt_tokens = 0
+        self.session_completion_tokens = 0
+        self.session_reasoning_tokens = 0
+        self.session_estimated_cost_usd = 0.0
+        self.closed = False
+
+    def get_activity_summary(self):
+        return {"api_call_count": 0, "max_iterations": 1}
+
+    def close(self):
+        self.closed = True
+
+
+class _InlineExecutor:
+    def __init__(self, **_kwargs):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return None
+
+    def submit(self, function, *args, **kwargs):
+        future = Future()
+        try:
+            future.set_result(function(*args, **kwargs))
+        except BaseException as error:
+            future.set_exception(error)
+        return future
+
+    def shutdown(self, wait=True):
+        return None
+
+
+def _runtime_observer_harness(monkeypatch, tmp_path, run, executor_type):
+    from agent import durable_run_delegation_observer as observer_module
+    from agent.durable_run_delegation_observer import DelegationDurableObserver
+    from agent.durable_run_ledger import DurableRunLedger
+    from tools import daemon_pool
+
+    connection_count = 0
+    real_ledger = DurableRunLedger
+
+    def counted_ledger(*args, **kwargs):
+        nonlocal connection_count
+        connection_count += 1
+        return real_ledger(*args, **kwargs)
+
+    monkeypatch.setattr(observer_module, "DurableRunLedger", counted_ledger)
+    monkeypatch.setattr(daemon_pool, "DaemonThreadPoolExecutor", executor_type)
+    monkeypatch.setattr(delegate, "_get_child_timeout", lambda: 1.0)
+    monkeypatch.setattr(delegate, "_dump_subagent_timeout_diagnostic", lambda **_: None)
+    child = _RuntimeChild("runtime-boundary", run)
+    observer = DelegationDurableObserver.prepare_candidate(
+        db_path=tmp_path / "durable_runs.db",
+        subagent_id=child._subagent_id,
+        aggregate_delegation_id="deleg_runtime_boundary",
+        task_index=0,
+        goal="runtime proof",
+        background_requested=False,
+        process_pid=123,
+        process_start_time=456,
+        parent_session_id="parent",
+        child_session_id=child.session_id,
+    )
+    assert observer is not None
+    child._durable_delegation_observer = observer
+    observer.create_intent()
+    parent = _parent()
+
+    def finish():
+        result = delegate._run_single_child(0, "runtime proof", child, parent)
+        delegate._finalize_child_results(
+            [result], [{"goal": "runtime proof"}], [(0, {}, child)], parent
+        )
+        with real_ledger(observer.db_path) as ledger:
+            snapshot = ledger.get_snapshot(observer.run_id)
+        assert snapshot is not None
+        return result, snapshot, connection_count
+
+    return child, observer, finish
+
+
+def _assert_private_exact_result_proof(child, result):
+    registered = child._durable_delegation_finalization
+    assert registered[0] is result
+    assert not any("proof" in key for key in result)
+    assert not any("durable" in key for key in result)
+
+
+def test_real_run_single_child_callable_success_completes_durable_chain(
+    monkeypatch, tmp_path
+):
+    from agent.durable_run_ledger import EventState, EvidenceState, RunState, StepState
+
+    entries = []
+
+    def run(**_kwargs):
+        entries.append("entered")
+        return {"completed": True, "final_response": "done", "api_calls": 1}
+
+    child, observer, finish = _runtime_observer_harness(
+        monkeypatch, tmp_path, run, _InlineExecutor
+    )
+    result, snapshot, connections = finish()
+
+    assert entries == ["entered"]
+    assert result["status"] == "completed"
+    _assert_private_exact_result_proof(child, result)
+    assert snapshot.run.state is RunState.COMPLETED
+    assert snapshot.steps[0].state is StepState.SUCCEEDED
+    assert snapshot.steps[0].owner is None
+    assert len(snapshot.events) == 6
+    assert {event.kind: event.state for event in snapshot.events} == {
+        "delegation.run.started": EventState.COMMITTED,
+        "delegation.step.started": EventState.COMMITTED,
+        "effect.dispatched": EventState.OBSERVED,
+        "effect.result": EventState.COMMITTED,
+        "delegation.run.completed": EventState.COMMITTED,
+        "delegation.step.succeeded": EventState.COMMITTED,
+    }
+    assert [item.state for item in snapshot.evidence] == [EvidenceState.VERIFIED]
+    assert connections == 4
+    assert not observer.active
+
+
+@pytest.mark.parametrize(
+    ("error", "expected_status"),
+    [
+        pytest.param(ValueError("callable failed"), "error", id="value-error"),
+        pytest.param(TimeoutError("inside"), "error", id="callable-timeout-error"),
+    ],
+)
+def test_real_run_single_child_callable_exception_uses_callable_exited_proof(
+    monkeypatch, tmp_path, error, expected_status
+):
+    from agent.durable_run_delegation_observer import FinalizationProof
+    from agent.durable_run_ledger import EventState, EvidenceState, RunState, StepState
+
+    entries = []
+
+    def run(**_kwargs):
+        entries.append("entered")
+        raise error
+
+    child, observer, finish = _runtime_observer_harness(
+        monkeypatch, tmp_path, run, _InlineExecutor
+    )
+    result, snapshot, connections = finish()
+
+    assert entries == ["entered"]
+    assert result["status"] == expected_status
+    _assert_private_exact_result_proof(child, result)
+    assert (
+        child._durable_delegation_finalization[1] is FinalizationProof.CALLABLE_EXITED
+    )
+    assert snapshot.run.state is RunState.FAILED
+    assert snapshot.steps[0].state is StepState.FAILED
+    result_event = next(
+        event for event in snapshot.events if event.kind == "effect.result"
+    )
+    assert result_event.state is EventState.REJECTED
+    assert len(snapshot.events) == 6
+    assert {event.kind: event.state for event in snapshot.events} == {
+        "delegation.run.started": EventState.COMMITTED,
+        "delegation.step.started": EventState.COMMITTED,
+        "effect.dispatched": EventState.OBSERVED,
+        "effect.result": EventState.REJECTED,
+        "delegation.run.failed": EventState.REJECTED,
+        "delegation.step.failed": EventState.REJECTED,
+    }
+    assert snapshot.evidence[0].state is EvidenceState.VERIFIED
+    assert connections == 4
+    assert not observer.active
+
+
+def test_real_run_single_child_unresolved_host_wait_timeout_is_observation_only(
+    monkeypatch, tmp_path
+):
+    from agent.durable_run_delegation_observer import FinalizationProof
+    from agent.durable_run_ledger import EventState, RunState, StepState
+
+    entries = []
+
+    class UnresolvedFuture:
+        def result(self, timeout=None):
+            raise FuturesTimeoutError()
+
+        def done(self):
+            return False
+
+    class TimeoutExecutor(_InlineExecutor):
+        def submit(self, function, *args, **kwargs):
+            return UnresolvedFuture()
+
+    def run(**_kwargs):
+        entries.append("entered")
+
+    child, observer, finish = _runtime_observer_harness(
+        monkeypatch, tmp_path, run, TimeoutExecutor
+    )
+    result, snapshot, connections = finish()
+
+    assert entries == []
+    assert result["status"] == "timeout"
+    _assert_private_exact_result_proof(child, result)
+    assert (
+        child._durable_delegation_finalization[1] is FinalizationProof.HOST_WAIT_TIMEOUT
+    )
+    assert snapshot.run.state is RunState.RUNNING
+    assert snapshot.steps[0].state is StepState.RUNNING
+    assert snapshot.steps[0].owner == observer.owner
+    assert [(event.kind, event.state) for event in snapshot.events] == [
+        ("delegation.run.started", EventState.COMMITTED),
+        ("delegation.step.started", EventState.COMMITTED),
+        ("effect.dispatched", EventState.OBSERVED),
+        ("delegation.wait.timeout", EventState.UNKNOWN),
+    ]
+    assert snapshot.evidence == ()
+    assert connections == 4
+    assert not observer.active
+
+
+def test_real_run_single_child_inner_submit_rejection_proves_no_callable_entry(
+    monkeypatch, tmp_path
+):
+    from agent.durable_run_delegation_observer import FinalizationProof
+    from agent.durable_run_ledger import EventState, RunState, StepState
+
+    entries = []
+
+    class RejectingExecutor(_InlineExecutor):
+        def submit(self, function, *args, **kwargs):
+            raise RuntimeError("inner rejected")
+
+    def run(**_kwargs):
+        entries.append("entered")
+
+    child, observer, finish = _runtime_observer_harness(
+        monkeypatch, tmp_path, run, RejectingExecutor
+    )
+    result, snapshot, connections = finish()
+
+    assert entries == []
+    assert result["status"] == "error"
+    _assert_private_exact_result_proof(child, result)
+    assert (
+        child._durable_delegation_finalization[1]
+        is FinalizationProof.INNER_SUBMIT_REJECTED
+    )
+    assert snapshot.run.state is RunState.FAILED
+    assert snapshot.steps[0].state is StepState.FAILED
+    result_event = next(
+        event for event in snapshot.events if event.kind == "effect.result"
+    )
+    assert result_event.state is EventState.REJECTED
+    assert len(snapshot.events) == 6
+    assert {event.kind: event.state for event in snapshot.events} == {
+        "delegation.run.started": EventState.COMMITTED,
+        "delegation.step.started": EventState.COMMITTED,
+        "effect.dispatched": EventState.OBSERVED,
+        "effect.result": EventState.REJECTED,
+        "delegation.run.failed": EventState.REJECTED,
+        "delegation.step.failed": EventState.REJECTED,
+    }
+    assert connections == 4
+    assert not observer.active
+
+
+def test_real_run_single_child_unproved_post_submit_failure_preserves_dispatch_prefix(
+    monkeypatch, tmp_path
+):
+    from agent.durable_run_ledger import EventState, RunState, StepState
+
+    entries = []
+
+    class BrokenFuture:
+        def result(self, timeout=None):
+            raise RuntimeError("future transport failed")
+
+        def done(self):
+            return False
+
+    class BrokenFutureExecutor(_InlineExecutor):
+        def submit(self, function, *args, **kwargs):
+            return BrokenFuture()
+
+    def run(**_kwargs):
+        entries.append("entered")
+
+    child, observer, finish = _runtime_observer_harness(
+        monkeypatch, tmp_path, run, BrokenFutureExecutor
+    )
+    result, snapshot, connections = finish()
+
+    assert entries == []
+    assert result["status"] == "error"
+    assert not hasattr(child, "_durable_delegation_finalization")
+    assert snapshot.run.state is RunState.RUNNING
+    assert snapshot.steps[0].state is StepState.RUNNING
+    assert snapshot.steps[0].owner == observer.owner
+    assert [(event.kind, event.state) for event in snapshot.events] == [
+        ("delegation.run.started", EventState.COMMITTED),
+        ("delegation.step.started", EventState.COMMITTED),
+        ("effect.dispatched", EventState.OBSERVED),
+    ]
+    assert snapshot.evidence == ()
+    assert connections == 3
+    assert observer.active
+
+
+def _install_runtime_delegate_builder(monkeypatch, tmp_path, run_factory):
+    from agent.durable_run_delegation_observer import DelegationDurableObserver
+    from tools import delegation_live_log
+
+    _install_config(monkeypatch, True)
+    monkeypatch.setattr(
+        delegate, "_resolve_delegation_credentials", lambda *_: _credentials()
+    )
+    monkeypatch.setattr(
+        delegation_live_log, "new_live_delegation_id", lambda: "deleg_runtime_fallback"
+    )
+    monkeypatch.setattr(
+        delegation_live_log,
+        "create_live_transcripts",
+        lambda *_args, **_kwargs: (None, [], []),
+    )
+    monkeypatch.setattr(
+        delegation_live_log, "update_manifest_statuses", lambda *_args: None
+    )
+    children = []
+    observers = []
+
+    def build(**kwargs):
+        index = kwargs["task_index"]
+        child = _RuntimeChild(f"runtime-delegate-{index}", run_factory(index))
+        observer = DelegationDurableObserver.prepare_candidate(
+            db_path=tmp_path / "profile" / "durable_runs.db",
+            subagent_id=child._subagent_id,
+            aggregate_delegation_id=kwargs["aggregate_delegation_id"],
+            task_index=index,
+            goal=kwargs["goal"],
+            background_requested=kwargs["background_requested"],
+            process_pid=123,
+            process_start_time=456,
+            parent_session_id="parent",
+            child_session_id=child.session_id,
+            role=kwargs["role"],
+        )
+        assert observer is not None
+        child._durable_delegation_observer_candidate = observer
+        children.append(child)
+        observers.append(observer)
+        return child
+
+    monkeypatch.setattr(delegate, "_build_child_preserving_parent_tools", build)
+    monkeypatch.setattr(delegate, "_get_child_timeout", lambda: 1.0)
+    return children, observers
+
+
+def test_outer_batch_submit_rejection_before_run_single_child_does_not_start_or_finalize(
+    monkeypatch, tmp_path
+):
+    from agent.durable_run_ledger import DurableRunLedger, RunState, StepState
+    from tools import daemon_pool
+
+    entries = []
+
+    def run_factory(index):
+        def run(**_kwargs):
+            entries.append(index)
+
+        return run
+
+    children, observers = _install_runtime_delegate_builder(
+        monkeypatch, tmp_path, run_factory
+    )
+    rejection = RuntimeError("outer submit rejected")
+    submit_calls = []
+
+    class OuterRejectingExecutor(_InlineExecutor):
+        def submit(self, function, *args, **kwargs):
+            submit_calls.append((function, args, kwargs))
+            raise rejection
+
+    monkeypatch.setattr(daemon_pool, "DaemonThreadPoolExecutor", OuterRejectingExecutor)
+
+    run_single_calls = []
+    finalize_calls = []
+    real_run_single_child = delegate._run_single_child
+    real_finalize_child_results = delegate._finalize_child_results
+
+    def counted_run_single_child(*args, **kwargs):
+        run_single_calls.append((args, kwargs))
+        return real_run_single_child(*args, **kwargs)
+
+    def counted_finalize_child_results(*args, **kwargs):
+        finalize_calls.append((args, kwargs))
+        return real_finalize_child_results(*args, **kwargs)
+
+    monkeypatch.setattr(delegate, "_run_single_child", counted_run_single_child)
+    monkeypatch.setattr(
+        delegate, "_finalize_child_results", counted_finalize_child_results
+    )
+
+    with pytest.raises(RuntimeError) as caught:
+        delegate.delegate_task(
+            tasks=[{"goal": "one"}, {"goal": "two"}], parent_agent=_parent()
+        )
+
+    assert caught.value is rejection
+    assert len(submit_calls) == 1
+    assert run_single_calls == []
+    assert finalize_calls == []
+    assert entries == []
+    assert all(
+        not hasattr(child, "_durable_delegation_finalization") for child in children
+    )
+    with DurableRunLedger(observers[0].db_path) as ledger:
+        snapshots = [
+            snapshot
+            for observer in observers
+            if (snapshot := ledger.get_snapshot(observer.run_id)) is not None
+        ]
+    assert len(snapshots) == 2
+    assert all(snapshot.run.state is RunState.CREATED for snapshot in snapshots)
+    assert all(snapshot.steps[0].state is StepState.PENDING for snapshot in snapshots)
+    assert all(
+        snapshot.events == () and snapshot.evidence == () for snapshot in snapshots
+    )
+    assert all(observer.active for observer in observers)
+
+
+@pytest.mark.parametrize("failure_mode", ["executor", "persistence"])
+def test_background_async_rejection_runs_once_with_same_durable_identity(
+    monkeypatch, tmp_path, failure_mode
+):
+    import sqlite3
+
+    from agent.durable_run_ledger import (
+        DurableRunLedger,
+        EventState,
+        EvidenceState,
+        RunState,
+        StepState,
+    )
+    from gateway import session_context
+    from tools import async_delegation, daemon_pool
+    from tools.process_registry import process_registry
+
+    entries = []
+
+    def run_factory(index):
+        def run(**_kwargs):
+            entries.append(index)
+            return {
+                "completed": True,
+                "final_response": "fallback completed",
+                "api_calls": 1,
+            }
+
+        return run
+
+    children, observers = _install_runtime_delegate_builder(
+        monkeypatch, tmp_path, run_factory
+    )
+    monkeypatch.setattr(daemon_pool, "DaemonThreadPoolExecutor", _InlineExecutor)
+    monkeypatch.setattr(session_context, "async_delivery_supported", lambda: True)
+    async_db_path = tmp_path / "async-state.db"
+    monkeypatch.setattr(async_delegation, "_db_path", lambda: async_db_path)
+    with async_delegation._transaction():
+        pass
+    persisted_records = []
+    persisted_rows = []
+    real_persist_dispatch = async_delegation._persist_dispatch
+
+    def persist_dispatch(record):
+        persisted_records.append(dict(record))
+        if failure_mode == "persistence":
+            raise sqlite3.OperationalError("injected persistence failure")
+        real_persist_dispatch(record)
+        with sqlite3.connect(async_db_path) as connection:
+            persisted_rows.append(
+                connection.execute(
+                    "SELECT delegation_id, state, child_subagent_ids_json "
+                    "FROM async_delegations WHERE delegation_id = ?",
+                    (record["delegation_id"],),
+                ).fetchone()
+            )
+
+    class RejectingAsyncExecutor:
+        def submit(self, function, *args, **kwargs):
+            raise RuntimeError("executor submit rejected")
+
+    monkeypatch.setattr(async_delegation, "_persist_dispatch", persist_dispatch)
+    if failure_mode == "executor":
+        monkeypatch.setattr(
+            async_delegation,
+            "_get_executor",
+            lambda _max_workers: RejectingAsyncExecutor(),
+        )
+    else:
+        monkeypatch.setattr(
+            async_delegation,
+            "_get_executor",
+            lambda _max_workers: (_ for _ in ()).throw(
+                AssertionError("executor must not be requested")
+            ),
+        )
+
+    output = json.loads(
+        delegate.delegate_task(
+            goal="fallback runtime proof", background=True, parent_agent=_parent()
+        )
+    )
+
+    assert len(children) == 1
+    assert len(observers) == 1
+    assert len(persisted_records) == 1
+    assert entries == [0]
+    assert output["results"][0]["status"] == "completed"
+    assert output["results"][0]["summary"] == "fallback completed"
+    assert output["note"] == (
+        "The background delegation pool was at capacity "
+        "(delegation.max_concurrent_children), so the subagent(s) ran "
+        "SYNCHRONOUSLY and the result is included above. Raise "
+        "delegation.max_concurrent_children in config.yaml to allow "
+        "more concurrent background delegations."
+    )
+    assert "mode" not in output and output.get("status") != "dispatched"
+    public_output = json.dumps(output, sort_keys=True)
+    assert "_child_subagent_ids" not in public_output
+    assert "child_subagent_ids_json" not in public_output
+    assert children[0]._subagent_id not in public_output
+    assert process_registry.completion_queue.empty()
+    assert not any("proof" in key or "durable" in key for key in output["results"][0])
+    observer = observers[0]
+    persisted_record = persisted_records[0]
+    assert persisted_record["delegation_id"] == "deleg_runtime_fallback"
+    assert json.loads(persisted_record["_child_subagent_ids"]) == [
+        {"task_index": 0, "subagent_id": children[0]._subagent_id}
+    ]
+    assert persisted_rows == (
+        [
+            (
+                "deleg_runtime_fallback",
+                "running",
+                persisted_record["_child_subagent_ids"],
+            )
+        ]
+        if failure_mode == "executor"
+        else []
+    )
+    with async_delegation._records_lock:
+        assert "deleg_runtime_fallback" not in async_delegation._records
+    with sqlite3.connect(async_db_path) as connection:
+        assert (
+            connection.execute(
+                "SELECT delegation_id FROM async_delegations WHERE delegation_id = ?",
+                ("deleg_runtime_fallback",),
+            ).fetchone()
+            is None
+        )
+    with DurableRunLedger(observer.db_path) as ledger:
+        snapshot = ledger.get_snapshot(observer.run_id)
+    assert snapshot is not None
+    assert snapshot.run.id == observer.run_id
+    assert snapshot.steps[0].id == observer.step_id
+    assert snapshot.run.metadata["aggregate_delegation_id"] == (
+        "deleg_runtime_fallback"
+    )
+    assert snapshot.run.state is RunState.COMPLETED
+    assert snapshot.steps[0].state is StepState.SUCCEEDED
+    assert snapshot.steps[0].owner is None
+    assert len(snapshot.events) == 6
+    assert {event.kind: event.state for event in snapshot.events} == {
+        "delegation.run.started": EventState.COMMITTED,
+        "delegation.step.started": EventState.COMMITTED,
+        "effect.dispatched": EventState.OBSERVED,
+        "effect.result": EventState.COMMITTED,
+        "delegation.run.completed": EventState.COMMITTED,
+        "delegation.step.succeeded": EventState.COMMITTED,
+    }
+    assert [evidence.state for evidence in snapshot.evidence] == [
+        EvidenceState.VERIFIED
+    ]
+    assert not observer.active
