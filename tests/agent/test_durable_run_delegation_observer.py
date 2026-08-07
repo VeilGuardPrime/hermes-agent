@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+import threading
 from dataclasses import asdict, fields
 from pathlib import Path
 from typing import Any, cast
@@ -18,8 +19,15 @@ from agent.durable_run_delegation_observer import (
     _REDACTION_COMPLETION_SUFFIX,
     _REDACTED_SECRET_SENTINEL,
     DelegationDurableObserver,
+    FinalizationProof,
 )
-from agent.durable_run_ledger import DurableRunLedger, RunState, StepState
+from agent.durable_run_ledger import (
+    DurableRunLedger,
+    EventState,
+    EvidenceState,
+    RunState,
+    StepState,
+)
 
 
 _UUID_ID = re.compile(r"^[a-z-]+:[0-9a-f]{32}$")
@@ -675,3 +683,740 @@ def test_profile_database_paths_are_isolated(tmp_path):
     with DurableRunLedger(second.db_path) as ledger_b:
         assert ledger_b.get_snapshot(second.run_id) is not None
         assert ledger_b.get_snapshot(first.run_id) is None
+
+
+def _running_candidate(tmp_path: Path) -> DelegationDurableObserver:
+    candidate = _require_candidate(tmp_path)
+    candidate.create_intent()
+    candidate.start_and_claim()
+    candidate.record_dispatch()
+    assert candidate.active
+    return candidate
+
+
+def test_start_and_dispatch_persist_truthful_owned_prefix(tmp_path):
+    candidate = _running_candidate(tmp_path)
+
+    with DurableRunLedger(candidate.db_path) as ledger:
+        snapshot = ledger.get_snapshot(candidate.run_id)
+
+    assert snapshot is not None
+    assert snapshot.run.state is RunState.RUNNING
+    assert snapshot.steps[0].state is StepState.RUNNING
+    assert snapshot.steps[0].owner == candidate.owner
+    assert [(event.kind, event.state) for event in snapshot.events] == [
+        ("delegation.run.started", EventState.COMMITTED),
+        ("delegation.step.started", EventState.COMMITTED),
+        ("effect.dispatched", EventState.OBSERVED),
+    ]
+    dispatch = snapshot.events[-1]
+    assert dispatch.id == candidate._ids.dispatch_event_id
+    assert dispatch.step_id == candidate.step_id
+    assert dispatch.payload == {
+        "effect_contract": "non_idempotent",
+        "effect_id": candidate._ids.dispatch_event_id,
+        "effect_kind": "delegated_child",
+        "idempotency_key": None,
+    }
+
+
+@pytest.mark.parametrize(
+    ("status", "result_state", "evidence_state", "run_state", "step_state"),
+    [
+        (
+            "completed",
+            EventState.COMMITTED,
+            EvidenceState.VERIFIED,
+            RunState.COMPLETED,
+            StepState.SUCCEEDED,
+        ),
+        (
+            "success",
+            EventState.COMMITTED,
+            EvidenceState.VERIFIED,
+            RunState.COMPLETED,
+            StepState.SUCCEEDED,
+        ),
+        (
+            "failed",
+            EventState.REJECTED,
+            EvidenceState.VERIFIED,
+            RunState.FAILED,
+            StepState.FAILED,
+        ),
+        (
+            "error",
+            EventState.REJECTED,
+            EvidenceState.VERIFIED,
+            RunState.FAILED,
+            StepState.FAILED,
+        ),
+        (
+            "interrupted",
+            EventState.INTERRUPTED,
+            EvidenceState.CAPTURED,
+            RunState.CANCELLED,
+            StepState.CANCELLED,
+        ),
+        (
+            "cancelled",
+            EventState.INTERRUPTED,
+            EvidenceState.CAPTURED,
+            RunState.CANCELLED,
+            StepState.CANCELLED,
+        ),
+        (
+            "canceled",
+            EventState.INTERRUPTED,
+            EvidenceState.CAPTURED,
+            RunState.CANCELLED,
+            StepState.CANCELLED,
+        ),
+        (
+            "unknown",
+            EventState.UNKNOWN,
+            EvidenceState.UNKNOWN,
+            RunState.UNKNOWN,
+            StepState.UNKNOWN,
+        ),
+        (
+            "stalled",
+            EventState.UNKNOWN,
+            EvidenceState.UNKNOWN,
+            RunState.UNKNOWN,
+            StepState.UNKNOWN,
+        ),
+        (
+            None,
+            EventState.UNKNOWN,
+            EvidenceState.UNKNOWN,
+            RunState.UNKNOWN,
+            StepState.UNKNOWN,
+        ),
+        (
+            object(),
+            EventState.UNKNOWN,
+            EvidenceState.UNKNOWN,
+            RunState.UNKNOWN,
+            StepState.UNKNOWN,
+        ),
+    ],
+)
+def test_callable_exit_status_table(
+    tmp_path, status, result_state, evidence_state, run_state, step_state
+):
+    candidate = _running_candidate(tmp_path)
+    result = {
+        "task_index": 3,
+        "status": status,
+        "api_calls": 2,
+        "duration_seconds": 1.25,
+    }
+
+    candidate.register_callable_exited(result)
+    candidate.finalize(result, FinalizationProof.CALLABLE_EXITED)
+
+    with DurableRunLedger(candidate.db_path) as ledger:
+        snapshot = ledger.get_snapshot(candidate.run_id)
+    assert snapshot is not None
+    assert snapshot.run.state is run_state
+    assert snapshot.steps[0].state is step_state
+    assert snapshot.steps[0].owner is None
+    result_event = next(
+        event for event in snapshot.events if event.kind == "effect.result"
+    )
+    assert result_event.state is result_state
+    assert result_event.payload["dispatch_event_id"] == candidate._ids.dispatch_event_id
+    assert result_event.payload["status"] in {
+        "success",
+        "failed",
+        "cancelled",
+        "unknown",
+    }
+    assert len(snapshot.evidence) == 1
+    evidence = snapshot.evidence[0]
+    assert evidence.id == candidate._ids.evidence_id
+    assert evidence.event_id == result_event.id
+    assert evidence.state is evidence_state
+    assert not candidate.active
+
+
+def test_result_snapshot_is_immutable_after_proof_registration(tmp_path):
+    candidate = _running_candidate(tmp_path)
+    result = {
+        "status": "failed",
+        "api_calls": 2,
+        "duration_seconds": 1.25,
+        "exit_reason": "failed",
+    }
+    candidate.register_callable_exited(result)
+
+    result.update({
+        "status": "completed",
+        "api_calls": 999,
+        "duration_seconds": 999.0,
+        "exit_reason": "completed",
+    })
+    candidate.finalize(result, FinalizationProof.CALLABLE_EXITED)
+
+    with DurableRunLedger(candidate.db_path) as ledger:
+        snapshot = ledger.get_snapshot(candidate.run_id)
+    assert snapshot is not None
+    result_event = next(
+        event for event in snapshot.events if event.kind == "effect.result"
+    )
+    assert result_event.state is EventState.REJECTED
+    assert result_event.payload == {
+        "dispatch_event_id": candidate._ids.dispatch_event_id,
+        "status": "failed",
+        "api_calls": 2,
+        "duration_seconds": 1.25,
+        "exit_reason": "failed",
+    }
+    assert snapshot.evidence[0].metadata == {
+        "status": "failed",
+        "api_calls": 2,
+        "duration_seconds": 1.25,
+        "exit_reason": "failed",
+    }
+    assert snapshot.run.state is RunState.FAILED
+    assert snapshot.steps[0].state is StepState.FAILED
+    assert not candidate.active
+
+
+def test_multimegabyte_status_is_rejected_before_strip_or_lower(tmp_path):
+    class ExplodingHugeStatus(str):
+        def strip(self, *args, **kwargs):
+            raise AssertionError("unbounded strip called")
+
+        def lower(self):
+            raise AssertionError("unbounded lower called")
+
+    candidate = _running_candidate(tmp_path)
+    result = {"status": ExplodingHugeStatus("x" * 4_000_000)}
+
+    candidate.register_callable_exited(result)
+    candidate.finalize(result, FinalizationProof.CALLABLE_EXITED)
+
+    with DurableRunLedger(candidate.db_path) as ledger:
+        snapshot = ledger.get_snapshot(candidate.run_id)
+    assert snapshot is not None
+    result_event = next(
+        event for event in snapshot.events if event.kind == "effect.result"
+    )
+    assert result_event.state is EventState.UNKNOWN
+    assert result_event.payload["status"] == "unknown"
+    assert snapshot.run.state is RunState.UNKNOWN
+    assert not candidate.active
+
+
+def test_hostile_mapping_get_exception_disables_without_raw_log_or_write(
+    tmp_path, caplog
+):
+    class HostileMapping(dict):
+        def get(self, key, default=None):
+            raise RuntimeError("raw-hostile-secret")
+
+    candidate = _running_candidate(tmp_path)
+    result = HostileMapping(status="completed")
+
+    candidate.register_callable_exited(result)
+    candidate.finalize(result, FinalizationProof.CALLABLE_EXITED)
+
+    assert not candidate.active
+    assert "raw-hostile-secret" not in caplog.text
+    with DurableRunLedger(candidate.db_path) as ledger:
+        snapshot = ledger.get_snapshot(candidate.run_id)
+    assert snapshot is not None
+    assert all(event.kind != "effect.result" for event in snapshot.events)
+    assert snapshot.evidence == ()
+
+
+def test_exact_result_identity_is_required_and_conflict_disables(tmp_path):
+    candidate = _running_candidate(tmp_path)
+    result = {"task_index": 3, "status": "completed"}
+    copy = dict(result)
+    candidate.register_callable_exited(result)
+
+    candidate.finalize(copy, FinalizationProof.CALLABLE_EXITED)
+
+    assert not candidate.active
+    with DurableRunLedger(candidate.db_path) as ledger:
+        snapshot = ledger.get_snapshot(candidate.run_id)
+    assert snapshot is not None
+    assert [event.kind for event in snapshot.events] == [
+        "delegation.run.started",
+        "delegation.step.started",
+        "effect.dispatched",
+    ]
+    assert snapshot.evidence == ()
+
+
+def test_duplicate_proof_and_finalize_are_exact_no_ops(tmp_path):
+    candidate = _running_candidate(tmp_path)
+    result = {"task_index": 3, "status": "completed"}
+    candidate.register_callable_exited(result)
+    candidate.register_callable_exited(result)
+    candidate.finalize(result, FinalizationProof.CALLABLE_EXITED)
+    candidate.finalize(result, FinalizationProof.CALLABLE_EXITED)
+
+    with DurableRunLedger(candidate.db_path) as ledger:
+        snapshot = ledger.get_snapshot(candidate.run_id)
+    assert snapshot is not None
+    assert sum(event.kind == "effect.result" for event in snapshot.events) == 1
+    assert len(snapshot.evidence) == 1
+
+
+def test_inner_submit_rejection_is_conservative_failure(tmp_path):
+    candidate = _running_candidate(tmp_path)
+    result = {"task_index": 3, "status": "completed"}
+    candidate.register_inner_submit_rejected(result)
+    candidate.finalize(result, FinalizationProof.INNER_SUBMIT_REJECTED)
+
+    with DurableRunLedger(candidate.db_path) as ledger:
+        snapshot = ledger.get_snapshot(candidate.run_id)
+    assert snapshot is not None
+    result_event = next(
+        event for event in snapshot.events if event.kind == "effect.result"
+    )
+    assert result_event.state is EventState.REJECTED
+    assert result_event.payload["status"] == "inner_submit_rejected"
+    assert snapshot.evidence[0].state is EvidenceState.VERIFIED
+    assert snapshot.evidence[0].summary == "inner callable submission rejected"
+    assert snapshot.run.state is RunState.FAILED
+    assert snapshot.steps[0].state is StepState.FAILED
+    assert not candidate.active
+
+
+def test_host_wait_timeout_is_one_nonterminal_observation(tmp_path):
+    candidate = _running_candidate(tmp_path)
+    result = {"task_index": 3, "status": "failed"}
+    candidate.register_host_wait_timeout(result)
+    candidate.record_wait_timeout(result)
+    candidate.record_wait_timeout(result)
+
+    with DurableRunLedger(candidate.db_path) as ledger:
+        snapshot = ledger.get_snapshot(candidate.run_id)
+    assert snapshot is not None
+    assert snapshot.run.state is RunState.RUNNING
+    assert snapshot.steps[0].state is StepState.RUNNING
+    assert snapshot.steps[0].owner == candidate.owner
+    assert snapshot.events[-1].kind == "delegation.wait.timeout"
+    assert snapshot.events[-1].state is EventState.UNKNOWN
+    assert snapshot.events[-1].payload == {
+        "dispatch_event_id": candidate._ids.dispatch_event_id
+    }
+    assert all(event.kind != "effect.result" for event in snapshot.events)
+    assert snapshot.evidence == ()
+    assert not candidate.active
+
+
+def test_host_wait_timeout_requires_exact_registered_result_identity(tmp_path):
+    copied_candidate = _running_candidate(tmp_path)
+    registered = {"task_index": 3, "status": "failed"}
+    copied = dict(registered)
+    copied_candidate.register_host_wait_timeout(registered)
+
+    copied_candidate.record_wait_timeout(copied)
+
+    assert not copied_candidate.active
+    with DurableRunLedger(copied_candidate.db_path) as ledger:
+        copied_snapshot = ledger.get_snapshot(copied_candidate.run_id)
+    assert copied_snapshot is not None
+    assert all(
+        event.kind != "delegation.wait.timeout" for event in copied_snapshot.events
+    )
+    assert all(event.kind != "effect.result" for event in copied_snapshot.events)
+    assert copied_snapshot.evidence == ()
+    assert copied_snapshot.run.state is RunState.RUNNING
+    assert copied_snapshot.steps[0].state is StepState.RUNNING
+    assert copied_snapshot.steps[0].owner == copied_candidate.owner
+
+    exact_candidate = _running_candidate(tmp_path)
+    exact = {"task_index": 3, "status": "failed"}
+    exact_candidate.register_host_wait_timeout(exact)
+    exact_candidate.record_wait_timeout(exact)
+
+    with DurableRunLedger(exact_candidate.db_path) as ledger:
+        exact_snapshot = ledger.get_snapshot(exact_candidate.run_id)
+    assert exact_snapshot is not None
+    assert [
+        event.kind
+        for event in exact_snapshot.events
+        if event.kind == "delegation.wait.timeout"
+    ] == ["delegation.wait.timeout"]
+    assert exact_snapshot.events[-1].state is EventState.UNKNOWN
+    assert all(event.kind != "effect.result" for event in exact_snapshot.events)
+    assert exact_snapshot.evidence == ()
+    assert exact_snapshot.run.state is RunState.RUNNING
+    assert exact_snapshot.steps[0].state is StepState.RUNNING
+    assert exact_snapshot.steps[0].owner == exact_candidate.owner
+    assert not exact_candidate.active
+
+
+def test_full_lifecycle_opens_at_most_four_connections(tmp_path, monkeypatch):
+    import agent.durable_run_delegation_observer as observer_module
+
+    real_ledger = DurableRunLedger
+    opens = 0
+
+    class CountingLedger(real_ledger):
+        def __init__(self, *args, **kwargs):
+            nonlocal opens
+            opens += 1
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(observer_module, "DurableRunLedger", CountingLedger)
+    candidate = _require_candidate(tmp_path)
+    result = {"task_index": 3, "status": "completed"}
+    candidate.create_intent()
+    candidate.start_and_claim()
+    candidate.record_dispatch()
+    candidate.register_callable_exited(result)
+    candidate.finalize(result, FinalizationProof.CALLABLE_EXITED)
+
+    assert opens == 4
+    assert not candidate.active
+
+
+def test_step_start_failure_leaves_running_pending_prefix_and_stops_later_work(
+    tmp_path, monkeypatch
+):
+    import agent.durable_run_delegation_observer as observer_module
+
+    candidate = _require_candidate(tmp_path)
+    candidate.create_intent()
+    real_ledger = DurableRunLedger
+    counts = {"open": 0, "run": 0, "step": 0, "claim": 0, "append": 0, "close": 0}
+
+    class StepStartFailingLedger:
+        def __init__(self, db_path, *, timeout):
+            counts["open"] += 1
+            self.inner = real_ledger(db_path, timeout=timeout)
+
+        def transition_run(self, *args):
+            counts["run"] += 1
+            return self.inner.transition_run(*args)
+
+        def transition_step(self, *args):
+            counts["step"] += 1
+            raise RuntimeError("raw-result-secret")
+
+        def claim_step_ownership(self, *args):
+            counts["claim"] += 1
+            return self.inner.claim_step_ownership(*args)
+
+        def append_event(self, event):
+            counts["append"] += 1
+            self.inner.append_event(event)
+
+        def close(self):
+            counts["close"] += 1
+            self.inner.close()
+
+    monkeypatch.setattr(observer_module, "DurableRunLedger", StepStartFailingLedger)
+    candidate.start_and_claim()
+    candidate.start_and_claim()
+    candidate.record_dispatch()
+
+    assert counts == {
+        "open": 1,
+        "run": 1,
+        "step": 1,
+        "claim": 0,
+        "append": 0,
+        "close": 1,
+    }
+    assert not candidate.active
+    with real_ledger(candidate.db_path) as ledger:
+        snapshot = ledger.get_snapshot(candidate.run_id)
+    assert snapshot is not None
+    assert snapshot.run.state is RunState.RUNNING
+    assert snapshot.steps[0].state is StepState.PENDING
+    assert snapshot.steps[0].owner is None
+    assert [event.kind for event in snapshot.events] == ["delegation.run.started"]
+
+
+def test_evidence_failure_leaves_exact_result_prefix_and_retains_owner(
+    tmp_path, monkeypatch, caplog
+):
+    import agent.durable_run_delegation_observer as observer_module
+
+    candidate = _running_candidate(tmp_path)
+    result = {"task_index": 3, "status": "completed"}
+    candidate.register_callable_exited(result)
+    real_ledger = DurableRunLedger
+    transitions = 0
+
+    class EvidenceFailingLedger(real_ledger):
+        def add_evidence(self, record):
+            raise RuntimeError("raw-result-secret")
+
+        def transition_one_step_run(self, **kwargs):
+            nonlocal transitions
+            transitions += 1
+            return super().transition_one_step_run(**kwargs)
+
+    monkeypatch.setattr(observer_module, "DurableRunLedger", EvidenceFailingLedger)
+    candidate.finalize(result, FinalizationProof.CALLABLE_EXITED)
+    candidate.finalize(result, FinalizationProof.CALLABLE_EXITED)
+
+    assert transitions == 0
+    assert not candidate.active
+    assert "raw-result-secret" not in caplog.text
+    with real_ledger(candidate.db_path) as ledger:
+        snapshot = ledger.get_snapshot(candidate.run_id)
+    assert snapshot is not None
+    assert snapshot.run.state is RunState.RUNNING
+    assert snapshot.steps[0].state is StepState.RUNNING
+    assert snapshot.steps[0].owner == candidate.owner
+    assert sum(event.kind == "effect.result" for event in snapshot.events) == 1
+    assert snapshot.evidence == ()
+
+
+def test_dispatch_close_failure_keeps_committed_dispatch_but_disables(
+    tmp_path, monkeypatch
+):
+    import agent.durable_run_delegation_observer as observer_module
+
+    candidate = _require_candidate(tmp_path)
+    candidate.create_intent()
+    candidate.start_and_claim()
+    real_ledger = DurableRunLedger
+
+    class CloseFailingLedger(real_ledger):
+        def close(self):
+            super().close()
+            raise RuntimeError("raw-close-secret")
+
+    monkeypatch.setattr(observer_module, "DurableRunLedger", CloseFailingLedger)
+    candidate.record_dispatch()
+    candidate.register_callable_exited({"status": "completed"})
+
+    assert not candidate.active
+    with real_ledger(candidate.db_path) as ledger:
+        snapshot = ledger.get_snapshot(candidate.run_id)
+    assert snapshot is not None
+    assert snapshot.events[-1].kind == "effect.dispatched"
+    assert snapshot.run.state is RunState.RUNNING
+    assert snapshot.steps[0].state is StepState.RUNNING
+    assert snapshot.steps[0].owner == candidate.owner
+
+
+def test_conflicting_second_proof_disables_without_finalize_write(tmp_path):
+    candidate = _running_candidate(tmp_path)
+    first = {"task_index": 3, "status": "completed"}
+    second = dict(first)
+    candidate.register_callable_exited(first)
+    candidate.register_callable_exited(second)
+    candidate.finalize(first, FinalizationProof.CALLABLE_EXITED)
+
+    assert not candidate.active
+    with DurableRunLedger(candidate.db_path) as ledger:
+        snapshot = ledger.get_snapshot(candidate.run_id)
+    assert snapshot is not None
+    assert all(event.kind != "effect.result" for event in snapshot.events)
+    assert snapshot.evidence == ()
+
+
+def test_concurrent_conflicting_proof_registrations_disable_without_write(tmp_path):
+    candidate = _running_candidate(tmp_path)
+    first = {"status": "completed"}
+    second = {"status": "failed"}
+    barrier = threading.Barrier(3)
+
+    def register(result):
+        barrier.wait()
+        candidate.register_callable_exited(result)
+
+    threads = [
+        threading.Thread(target=register, args=(first,)),
+        threading.Thread(target=register, args=(second,)),
+    ]
+    for thread in threads:
+        thread.start()
+    barrier.wait()
+    for thread in threads:
+        thread.join(timeout=5)
+        assert not thread.is_alive()
+
+    candidate.finalize(first, FinalizationProof.CALLABLE_EXITED)
+    candidate.finalize(second, FinalizationProof.CALLABLE_EXITED)
+
+    assert not candidate.active
+    with DurableRunLedger(candidate.db_path) as ledger:
+        snapshot = ledger.get_snapshot(candidate.run_id)
+    assert snapshot is not None
+    assert all(event.kind != "effect.result" for event in snapshot.events)
+    assert snapshot.evidence == ()
+
+
+def test_concurrent_identical_lifecycle_is_idempotent_and_uses_four_connections(
+    tmp_path, monkeypatch
+):
+    import agent.durable_run_delegation_observer as observer_module
+
+    real_ledger = DurableRunLedger
+    opens = 0
+
+    class CountingLedger(real_ledger):
+        def __init__(self, *args, **kwargs):
+            nonlocal opens
+            opens += 1
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(observer_module, "DurableRunLedger", CountingLedger)
+    candidate = _require_candidate(tmp_path)
+
+    def race(call):
+        barrier = threading.Barrier(3)
+
+        def worker():
+            barrier.wait()
+            call()
+
+        threads = [threading.Thread(target=worker) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        barrier.wait()
+        for thread in threads:
+            thread.join(timeout=5)
+            assert not thread.is_alive()
+
+    race(candidate.create_intent)
+    race(candidate.start_and_claim)
+    race(candidate.record_dispatch)
+    result = {"status": "completed"}
+    race(lambda: candidate.register_callable_exited(result))
+    race(lambda: candidate.finalize(result, FinalizationProof.CALLABLE_EXITED))
+
+    assert opens == 4
+    assert not candidate.active
+    with real_ledger(candidate.db_path) as ledger:
+        snapshot = ledger.get_snapshot(candidate.run_id)
+    assert snapshot is not None
+    assert sum(event.kind == "effect.result" for event in snapshot.events) == 1
+    assert len(snapshot.evidence) == 1
+    assert snapshot.run.state is RunState.COMPLETED
+
+
+def test_registration_finalize_race_cannot_mix_result_identity_and_snapshot(tmp_path):
+    entered_get = threading.Event()
+    release_get = threading.Event()
+
+    class BlockingResult(dict):
+        def get(self, key, default=None):
+            if key == "status":
+                entered_get.set()
+                assert release_get.wait(timeout=5)
+            return super().get(key, default)
+
+    candidate = _running_candidate(tmp_path)
+    registered = BlockingResult(status="failed")
+    conflicting = {"status": "completed"}
+    registration = threading.Thread(
+        target=candidate.register_callable_exited, args=(registered,)
+    )
+    finalization = threading.Thread(
+        target=candidate.finalize,
+        args=(conflicting, FinalizationProof.CALLABLE_EXITED),
+    )
+
+    registration.start()
+    assert entered_get.wait(timeout=5)
+    finalization.start()
+    release_get.set()
+    registration.join(timeout=5)
+    finalization.join(timeout=5)
+    assert not registration.is_alive()
+    assert not finalization.is_alive()
+
+    assert not candidate.active
+    with DurableRunLedger(candidate.db_path) as ledger:
+        snapshot = ledger.get_snapshot(candidate.run_id)
+    assert snapshot is not None
+    assert all(event.kind != "effect.result" for event in snapshot.events)
+    assert snapshot.evidence == ()
+
+
+@pytest.mark.parametrize(
+    (
+        "boundary",
+        "expected_run",
+        "expected_step",
+        "expected_events",
+        "evidence_count",
+        "owned",
+    ),
+    [
+        ("start.run", RunState.CREATED, StepState.PENDING, 0, 0, False),
+        ("start.claim", RunState.RUNNING, StepState.RUNNING, 2, 0, False),
+        ("dispatch", RunState.RUNNING, StepState.RUNNING, 2, 0, True),
+        ("finalize.result", RunState.RUNNING, StepState.RUNNING, 3, 0, True),
+        ("finalize.transition", RunState.RUNNING, StepState.RUNNING, 4, 1, True),
+    ],
+)
+def test_injected_phase_failures_preserve_each_truthful_prefix(
+    tmp_path,
+    monkeypatch,
+    boundary,
+    expected_run,
+    expected_step,
+    expected_events,
+    evidence_count,
+    owned,
+):
+    import agent.durable_run_delegation_observer as observer_module
+
+    candidate = _require_candidate(tmp_path)
+    candidate.create_intent()
+    if boundary in {"dispatch", "finalize.result", "finalize.transition"}:
+        candidate.start_and_claim()
+    if boundary in {"finalize.result", "finalize.transition"}:
+        candidate.record_dispatch()
+    result = {"task_index": 3, "status": "completed"}
+    if boundary.startswith("finalize"):
+        candidate.register_callable_exited(result)
+
+    real_ledger = DurableRunLedger
+
+    class PhaseFailingLedger(real_ledger):
+        def transition_run(self, *args, **kwargs):
+            if boundary == "start.run":
+                raise RuntimeError("raw-phase-secret")
+            return super().transition_run(*args, **kwargs)
+
+        def claim_step_ownership(self, *args, **kwargs):
+            if boundary == "start.claim":
+                raise RuntimeError("raw-phase-secret")
+            return super().claim_step_ownership(*args, **kwargs)
+
+        def append_event(self, record):
+            if boundary == "dispatch" or (
+                boundary == "finalize.result" and record.kind == "effect.result"
+            ):
+                raise RuntimeError("raw-phase-secret")
+            return super().append_event(record)
+
+        def transition_one_step_run(self, **kwargs):
+            if boundary == "finalize.transition":
+                raise RuntimeError("raw-phase-secret")
+            return super().transition_one_step_run(**kwargs)
+
+    monkeypatch.setattr(observer_module, "DurableRunLedger", PhaseFailingLedger)
+    if boundary.startswith("start"):
+        candidate.start_and_claim()
+    elif boundary == "dispatch":
+        candidate.record_dispatch()
+    else:
+        candidate.finalize(result, FinalizationProof.CALLABLE_EXITED)
+
+    assert not candidate.active
+    with real_ledger(candidate.db_path) as ledger:
+        snapshot = ledger.get_snapshot(candidate.run_id)
+    assert snapshot is not None
+    assert snapshot.run.state is expected_run
+    assert snapshot.steps[0].state is expected_step
+    assert len(snapshot.events) == expected_events
+    assert len(snapshot.evidence) == evidence_count
+    assert (snapshot.steps[0].owner == candidate.owner) is owned

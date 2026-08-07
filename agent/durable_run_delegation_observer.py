@@ -1,30 +1,39 @@
 """Private durable observation state for delegated-child execution.
 
-This Stage 4 slice prepares bounded candidates and persists only their initial
-run/step intent. Execution-boundary observation is deliberately deferred.
+This isolated Stage 4 slice prepares bounded candidates and implements the
+one-shot intent, start, dispatch, proof, timeout, and finalization phases. The
+producer wiring remains deliberately deferred.
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import math
 import re
+import threading
 import unicodedata
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from uuid import uuid4
 
 from agent.durable_run_ledger import (
     DurableRunLedger,
+    EventRecord,
+    EventState,
+    EvidenceRecord,
+    EvidenceState,
     ExecutionOwner,
+    OwnershipResult,
     RunRecord,
     RunState,
     StepRecord,
     StepState,
+    TransitionResult,
 )
 from agent.redact import redact_sensitive_text
 
@@ -37,6 +46,8 @@ _CORRELATION_MAX_BYTES = 256
 _OBJECTIVE_MAX_CHARS = 512
 _OBJECTIVE_MAX_BYTES = 1024
 _TASK_INDEX_MAX = 2_147_483_647
+_RESULT_ENUM_MAX_CHARS = 32
+_RESULT_METADATA_MAX_BYTES = 512
 _PRODUCER = "delegate_task"
 _SCHEMA = 1
 _EFFECT_CONTRACT = "non_idempotent"
@@ -90,6 +101,16 @@ class _CandidateState:
     session_id: str | None
     run_metadata: tuple[tuple[str, object], ...]
     step_metadata: tuple[tuple[str, object], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _ResultSnapshot:
+    """Bounded immutable fields captured once at proof registration."""
+
+    status: str
+    api_calls: int | None
+    duration_seconds: int | float | None
+    exit_reason: str | None
 
 
 def _new_id(prefix: str) -> str:
@@ -184,12 +205,36 @@ def _optional_safe_string(value: object) -> str | None:
 class DelegationDurableObserver:
     """One-shot, fail-open durable observer for one accepted delegated child."""
 
-    __slots__ = ("_active", "_intent_attempted", "_state")
+    __slots__ = (
+        "_active",
+        "_dispatch_attempted",
+        "_dispatch_succeeded",
+        "_finalize_attempted",
+        "_intent_attempted",
+        "_intent_succeeded",
+        "_lock",
+        "_proof",
+        "_proof_result",
+        "_proof_snapshot",
+        "_start_attempted",
+        "_start_succeeded",
+        "_state",
+    )
 
     def __init__(self, *, state: _CandidateState) -> None:
         self._state = state
+        self._lock = threading.RLock()
         self._active = True
         self._intent_attempted = False
+        self._intent_succeeded = False
+        self._start_attempted = False
+        self._start_succeeded = False
+        self._dispatch_attempted = False
+        self._dispatch_succeeded = False
+        self._finalize_attempted = False
+        self._proof: FinalizationProof | None = None
+        self._proof_result: Mapping[str, Any] | None = None
+        self._proof_snapshot: _ResultSnapshot | None = None
 
     @property
     def db_path(self) -> Path:
@@ -252,7 +297,8 @@ class DelegationDurableObserver:
 
     @property
     def active(self) -> bool:
-        return self._active
+        with self._lock:
+            return self._active
 
     @classmethod
     def prepare_candidate(
@@ -388,15 +434,22 @@ class DelegationDurableObserver:
             )
             return None
 
-    def _disable(self, boundary: str, error: Exception | None = None) -> None:
+    def _disable_locked(self, boundary: str, error: Exception | None = None) -> None:
         if not self._active:
             return
         self._active = False
+        self._proof = None
+        self._proof_result = None
+        self._proof_snapshot = None
         error_class = type(error).__name__ if error is not None else "DeferredBoundary"
         logger.warning("delegation observer disabled at %s (%s)", boundary, error_class)
 
     def create_intent(self) -> None:
         """Persist CREATED run then PENDING step through one ledger connection."""
+        with self._lock:
+            self._create_intent_locked()
+
+    def _create_intent_locked(self) -> None:
         if not self._active or self._intent_attempted:
             return
         self._intent_attempted = True
@@ -423,27 +476,454 @@ class DelegationDurableObserver:
                         failure = error
                         boundary = "intent.close"
         if failure is not None:
-            self._disable(boundary, failure)
+            self._disable_locked(boundary, failure)
+        else:
+            self._intent_succeeded = True
 
-    # Later Stage 4 tasks will replace these fail-open inactive stubs with the
-    # remaining bounded connection phases and private proof-gated finalization.
     def start_and_claim(self) -> None:
-        if self._active:
-            self._disable("start.deferred")
+        """Start run then step and claim ownership on one bounded connection."""
+        with self._lock:
+            self._start_and_claim_locked()
+
+    def _start_and_claim_locked(self) -> None:
+        if not self._active or self._start_attempted:
+            return
+        self._start_attempted = True
+        if not self._intent_succeeded:
+            self._disable_locked("start.without_intent")
+            return
+        ledger: DurableRunLedger | None = None
+        failure: Exception | None = None
+        boundary = "start.open"
+        try:
+            ledger = DurableRunLedger(
+                self._state.db_path,
+                timeout=_OBSERVER_SQLITE_LOCK_TIMEOUT_SECONDS,
+            )
+            boundary = "start.run"
+            run_result = ledger.transition_run(
+                RunState.CREATED,
+                RunState.RUNNING,
+                EventRecord(
+                    id=self._ids.run_started_event_id,
+                    run_id=self.run_id,
+                    kind="delegation.run.started",
+                    state=EventState.COMMITTED,
+                    occurred_at=self._state.observed_at,
+                ),
+            )
+            if run_result not in {TransitionResult.APPLIED, TransitionResult.NO_OP}:
+                raise RuntimeError("run start transition conflict")
+            boundary = "start.step"
+            step_result = ledger.transition_step(
+                self.step_id,
+                StepState.PENDING,
+                StepState.RUNNING,
+                EventRecord(
+                    id=self._ids.step_started_event_id,
+                    run_id=self.run_id,
+                    step_id=self.step_id,
+                    kind="delegation.step.started",
+                    state=EventState.COMMITTED,
+                    occurred_at=self._state.observed_at,
+                ),
+            )
+            if step_result not in {TransitionResult.APPLIED, TransitionResult.NO_OP}:
+                raise RuntimeError("step start transition conflict")
+            boundary = "start.claim"
+            claim_result = ledger.claim_step_ownership(
+                self.run_id, self.step_id, self.owner
+            )
+            if claim_result not in {OwnershipResult.APPLIED, OwnershipResult.NO_OP}:
+                raise RuntimeError("step ownership conflict")
+        except Exception as error:
+            failure = error
+        finally:
+            if ledger is not None:
+                try:
+                    ledger.close()
+                except Exception as error:
+                    if failure is None:
+                        failure = error
+                        boundary = "start.close"
+        if failure is not None:
+            self._disable_locked(boundary, failure)
+        else:
+            self._start_succeeded = True
 
     def record_dispatch(self) -> None:
-        if self._active:
-            self._disable("dispatch.deferred")
+        """Append the stable dispatch observation on one bounded connection."""
+        with self._lock:
+            self._record_dispatch_locked()
+
+    def _record_dispatch_locked(self) -> None:
+        if not self._active or self._dispatch_attempted:
+            return
+        self._dispatch_attempted = True
+        if not self._start_succeeded:
+            self._disable_locked("dispatch.without_start")
+            return
+        ledger: DurableRunLedger | None = None
+        failure: Exception | None = None
+        boundary = "dispatch.open"
+        try:
+            ledger = DurableRunLedger(
+                self._state.db_path,
+                timeout=_OBSERVER_SQLITE_LOCK_TIMEOUT_SECONDS,
+            )
+            boundary = "dispatch.event"
+            ledger.append_event(
+                EventRecord(
+                    id=self._ids.dispatch_event_id,
+                    run_id=self.run_id,
+                    step_id=self.step_id,
+                    kind="effect.dispatched",
+                    state=EventState.OBSERVED,
+                    occurred_at=self._state.observed_at,
+                    payload={
+                        "effect_contract": _EFFECT_CONTRACT,
+                        "effect_id": self._ids.dispatch_event_id,
+                        "effect_kind": "delegated_child",
+                        "idempotency_key": None,
+                    },
+                )
+            )
+        except Exception as error:
+            failure = error
+        finally:
+            if ledger is not None:
+                try:
+                    ledger.close()
+                except Exception as error:
+                    if failure is None:
+                        failure = error
+                        boundary = "dispatch.close"
+        if failure is not None:
+            self._disable_locked(boundary, failure)
+        else:
+            self._dispatch_succeeded = True
+
+    @staticmethod
+    def _bounded_result_enum(value: object) -> str:
+        if not isinstance(value, str) or str.__len__(value) > _RESULT_ENUM_MAX_CHARS:
+            return ""
+        return str.lower(str.strip(value))
+
+    @classmethod
+    def _snapshot_result(cls, normalized_result: Mapping[str, Any]) -> _ResultSnapshot:
+        status = cls._bounded_result_enum(normalized_result.get("status"))
+
+        raw_api_calls = normalized_result.get("api_calls")
+        api_calls = (
+            raw_api_calls
+            if type(raw_api_calls) is int and 0 <= raw_api_calls <= _TASK_INDEX_MAX
+            else None
+        )
+
+        raw_duration = normalized_result.get("duration_seconds")
+        duration: int | float | None = None
+        if type(raw_duration) in {int, float}:
+            numeric_duration = float(cast(int | float, raw_duration))
+            if (
+                math.isfinite(numeric_duration)
+                and 0 <= numeric_duration <= _TASK_INDEX_MAX
+            ):
+                duration = raw_duration
+
+        exit_reason = cls._bounded_result_enum(normalized_result.get("exit_reason"))
+        if exit_reason not in {
+            "completed",
+            "success",
+            "failed",
+            "error",
+            "interrupted",
+            "cancelled",
+            "canceled",
+            "unknown",
+            "stalled",
+        }:
+            exit_reason = ""
+
+        return _ResultSnapshot(
+            status=status,
+            api_calls=api_calls,
+            duration_seconds=duration,
+            exit_reason=exit_reason or None,
+        )
+
+    def _register_proof_locked(
+        self, normalized_result: Mapping[str, Any], proof: FinalizationProof
+    ) -> None:
+        if not self._active or self._finalize_attempted:
+            return
+        if not self._dispatch_succeeded or not isinstance(normalized_result, Mapping):
+            self._disable_locked("proof.invalid_source")
+            return
+        if self._proof_result is not None:
+            if self._proof_result is normalized_result and self._proof is proof:
+                return
+            self._disable_locked("proof.conflict")
+            return
+        try:
+            snapshot = self._snapshot_result(normalized_result)
+        except Exception as error:
+            self._disable_locked("proof.snapshot", error)
+            return
+        self._proof_result = normalized_result
+        self._proof = proof
+        self._proof_snapshot = snapshot
+
+    def register_callable_exited(self, normalized_result: Mapping[str, Any]) -> None:
+        """Register exact result identity after the callable has exited."""
+        with self._lock:
+            self._register_proof_locked(
+                normalized_result, FinalizationProof.CALLABLE_EXITED
+            )
+
+    def register_inner_submit_rejected(
+        self, normalized_result: Mapping[str, Any]
+    ) -> None:
+        """Register exact local pre-entry inner-submit rejection identity."""
+        with self._lock:
+            self._register_proof_locked(
+                normalized_result, FinalizationProof.INNER_SUBMIT_REJECTED
+            )
+
+    def register_host_wait_timeout(self, normalized_result: Mapping[str, Any]) -> None:
+        """Register exact host-timeout result identity without implying exit."""
+        with self._lock:
+            self._register_proof_locked(
+                normalized_result, FinalizationProof.HOST_WAIT_TIMEOUT
+            )
+
+    @staticmethod
+    def _result_metadata(snapshot: _ResultSnapshot, status: str) -> dict[str, Any]:
+        metadata: dict[str, Any] = {"status": status}
+        if snapshot.api_calls is not None:
+            metadata["api_calls"] = snapshot.api_calls
+        if snapshot.duration_seconds is not None:
+            metadata["duration_seconds"] = snapshot.duration_seconds
+        if snapshot.exit_reason is not None:
+            metadata["exit_reason"] = snapshot.exit_reason
+        if _canonical_object_size(metadata) >= _RESULT_METADATA_MAX_BYTES:
+            raise ValueError("result metadata exceeds canonical size bound")
+        return metadata
+
+    @staticmethod
+    def _classify_result(
+        snapshot: _ResultSnapshot, proof: FinalizationProof
+    ) -> tuple[EventState, EvidenceState, RunState, StepState, str, str]:
+        if proof is FinalizationProof.INNER_SUBMIT_REJECTED:
+            return (
+                EventState.REJECTED,
+                EvidenceState.VERIFIED,
+                RunState.FAILED,
+                StepState.FAILED,
+                "inner_submit_rejected",
+                "inner callable submission rejected",
+            )
+        if snapshot.status in {"completed", "success"}:
+            return (
+                EventState.COMMITTED,
+                EvidenceState.VERIFIED,
+                RunState.COMPLETED,
+                StepState.SUCCEEDED,
+                "success",
+                "normalized success report verified",
+            )
+        if snapshot.status in {"failed", "error"}:
+            return (
+                EventState.REJECTED,
+                EvidenceState.VERIFIED,
+                RunState.FAILED,
+                StepState.FAILED,
+                "failed",
+                "normalized failure report verified",
+            )
+        if snapshot.status in {"interrupted", "cancelled", "canceled"}:
+            return (
+                EventState.INTERRUPTED,
+                EvidenceState.CAPTURED,
+                RunState.CANCELLED,
+                StepState.CANCELLED,
+                "cancelled",
+                "normalized interruption report captured",
+            )
+        return (
+            EventState.UNKNOWN,
+            EvidenceState.UNKNOWN,
+            RunState.UNKNOWN,
+            StepState.UNKNOWN,
+            "unknown",
+            "normalized outcome unknown",
+        )
 
     def finalize(
         self,
         normalized_result: Mapping[str, Any],
         private_proof: FinalizationProof,
     ) -> None:
-        del normalized_result, private_proof
-        if self._active:
-            self._disable("finalize.deferred")
+        """Consume exact private proof and persist its truthful terminal prefix."""
+        with self._lock:
+            self._finalize_locked(normalized_result, private_proof)
 
-    def record_wait_timeout(self) -> None:
-        if self._active:
-            self._disable("wait_timeout.deferred")
+    def _finalize_locked(
+        self,
+        normalized_result: Mapping[str, Any],
+        private_proof: FinalizationProof,
+    ) -> None:
+        if not self._active or self._finalize_attempted:
+            return
+        if (
+            not isinstance(normalized_result, Mapping)
+            or not isinstance(private_proof, FinalizationProof)
+            or self._proof_result is not normalized_result
+            or self._proof is not private_proof
+            or self._proof_snapshot is None
+        ):
+            self._disable_locked("finalize.proof_conflict")
+            return
+        self._finalize_attempted = True
+        snapshot = self._proof_snapshot
+        self._proof_result = None
+        self._proof = None
+        self._proof_snapshot = None
+        if private_proof is FinalizationProof.HOST_WAIT_TIMEOUT:
+            self._record_wait_timeout_phase_locked()
+            if self._active:
+                self._active = False
+            return
+
+        try:
+            (
+                result_state,
+                evidence_state,
+                target_run_state,
+                target_step_state,
+                status,
+                summary,
+            ) = self._classify_result(snapshot, private_proof)
+            metadata = self._result_metadata(snapshot, status)
+        except Exception as error:
+            self._disable_locked("finalize.classify", error)
+            return
+        ledger: DurableRunLedger | None = None
+        failure: Exception | None = None
+        boundary = "finalize.open"
+        try:
+            ledger = DurableRunLedger(
+                self._state.db_path,
+                timeout=_OBSERVER_SQLITE_LOCK_TIMEOUT_SECONDS,
+            )
+            boundary = "finalize.result"
+            ledger.append_event(
+                EventRecord(
+                    id=self._ids.result_event_id,
+                    run_id=self.run_id,
+                    step_id=self.step_id,
+                    kind="effect.result",
+                    state=result_state,
+                    occurred_at=self._state.observed_at,
+                    payload={
+                        "dispatch_event_id": self._ids.dispatch_event_id,
+                        **metadata,
+                    },
+                )
+            )
+            boundary = "finalize.evidence"
+            ledger.add_evidence(
+                EvidenceRecord(
+                    id=self._ids.evidence_id,
+                    run_id=self.run_id,
+                    step_id=self.step_id,
+                    event_id=self._ids.result_event_id,
+                    kind="effect.verification",
+                    state=evidence_state,
+                    captured_at=self._state.observed_at,
+                    summary=summary,
+                    metadata=metadata,
+                )
+            )
+            boundary = "finalize.transition"
+            transition = ledger.transition_one_step_run(
+                run_id=self.run_id,
+                step_id=self.step_id,
+                expected_run_state=RunState.RUNNING,
+                expected_step_state=StepState.RUNNING,
+                target_run_state=target_run_state,
+                target_step_state=target_step_state,
+                run_event=EventRecord(
+                    id=self._ids.terminal_run_event_id,
+                    run_id=self.run_id,
+                    kind=f"delegation.run.{target_run_state.value}",
+                    state=result_state,
+                    occurred_at=self._state.observed_at,
+                    payload={"result_event_id": self._ids.result_event_id},
+                ),
+                step_event=EventRecord(
+                    id=self._ids.terminal_step_event_id,
+                    run_id=self.run_id,
+                    step_id=self.step_id,
+                    kind=f"delegation.step.{target_step_state.value}",
+                    state=result_state,
+                    occurred_at=self._state.observed_at,
+                    payload={"result_event_id": self._ids.result_event_id},
+                ),
+            )
+            if transition not in {TransitionResult.APPLIED, TransitionResult.NO_OP}:
+                raise RuntimeError("terminal transition conflict")
+        except Exception as error:
+            failure = error
+        finally:
+            if ledger is not None:
+                try:
+                    ledger.close()
+                except Exception as error:
+                    if failure is None:
+                        failure = error
+                        boundary = "finalize.close"
+        if failure is not None:
+            self._disable_locked(boundary, failure)
+        else:
+            self._active = False
+
+    def record_wait_timeout(self, normalized_result: Mapping[str, Any]) -> None:
+        """Finalize an exact registered host-timeout result identity."""
+        with self._lock:
+            self._finalize_locked(
+                normalized_result, FinalizationProof.HOST_WAIT_TIMEOUT
+            )
+
+    def _record_wait_timeout_phase_locked(self) -> None:
+        ledger: DurableRunLedger | None = None
+        failure: Exception | None = None
+        boundary = "wait_timeout.open"
+        try:
+            ledger = DurableRunLedger(
+                self._state.db_path,
+                timeout=_OBSERVER_SQLITE_LOCK_TIMEOUT_SECONDS,
+            )
+            boundary = "wait_timeout.event"
+            ledger.append_event(
+                EventRecord(
+                    id=self._ids.result_event_id,
+                    run_id=self.run_id,
+                    step_id=self.step_id,
+                    kind="delegation.wait.timeout",
+                    state=EventState.UNKNOWN,
+                    occurred_at=self._state.observed_at,
+                    payload={"dispatch_event_id": self._ids.dispatch_event_id},
+                )
+            )
+        except Exception as error:
+            failure = error
+        finally:
+            if ledger is not None:
+                try:
+                    ledger.close()
+                except Exception as error:
+                    if failure is None:
+                        failure = error
+                        boundary = "wait_timeout.close"
+        if failure is not None:
+            self._disable_locked(boundary, failure)
