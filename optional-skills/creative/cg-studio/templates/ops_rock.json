@@ -1,0 +1,7 @@
+[
+  {"op": "remesh",  "voxel": 0.01},
+  {"op": "noise",   "strength": 0.08, "scale": 0.35, "seed": 7},
+  {"op": "noise",   "strength": 0.02, "scale": 0.08, "seed": 3, "detail": 4},
+  {"op": "taper",   "factor": 0.25, "axis": "Z"},
+  {"op": "smooth",  "iterations": 3, "factor": 0.4}
+]
