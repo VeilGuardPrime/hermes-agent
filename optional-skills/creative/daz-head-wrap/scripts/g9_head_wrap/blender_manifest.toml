@@ -1,0 +1,11 @@
+schema_version = "1.0.0"
+
+id = "g9_head_wrap"
+version = "1.0.0"
+name = "G9 Head Wrap"
+tagline = "FaceBuilder heads onto Genesis 9 as a Daz morph"
+maintainer = "Matt Bray"
+type = "add-on"
+blender_version_min = "4.2.0"
+license = ["SPDX:GPL-3.0-or-later"]
+tags = ["Mesh", "Import-Export"]
